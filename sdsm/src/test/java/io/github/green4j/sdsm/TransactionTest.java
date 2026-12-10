@@ -5,8 +5,12 @@ import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * A task is the transaction. Everything it mutates - including what it reaches through the
@@ -53,6 +57,62 @@ class TransactionTest {
 
         assertEquals(2, recorder.batches(), "a snapshot and one delta");
         assertEquals(2, recorder.idsAfterSnapshot(ChangeKind.ADDED).size());
+    }
+
+    @Test
+    void shouldRefuseToFlushHalfATask() {
+        allPods();
+
+        structure.run(() -> {
+            structure.createNode("ingest-0", "pod");
+            assertThrows(IllegalStateException.class, structure::flushAll);
+        }).join();
+
+        assertEquals(2, recorder.batches(), "a snapshot and one delta");
+    }
+
+    /**
+     * Structures that share a thread: a task of one waiting on the other runs it there and then,
+     * as it would wait for ever behind itself.
+     */
+    @Test
+    void shouldRunATaskOfAStructureOnTheSameThreadInPlace() {
+        final Structure other = runtime.newStructure();
+
+        structure.run(() -> other.run(() -> other.createNode("ingest-0", "pod"))
+                .orTimeout(5, TimeUnit.SECONDS).join()).join();
+
+        assertEquals(1, other.matchedObjectIds("node").join().length);
+    }
+
+    @Test
+    void shouldRefuseToFlushHalfATaskFromAStructureOnTheSameThread() {
+        allPods();
+        final Structure other = runtime.newStructure();
+
+        structure.run(() -> {
+            structure.createNode("ingest-0", "pod");
+            other.run(() -> assertThrows(IllegalStateException.class, structure::flushAll))
+                    .orTimeout(5, TimeUnit.SECONDS).join();
+        }).join();
+
+        assertEquals(2, recorder.batches(), "a snapshot and one delta");
+    }
+
+    /**
+     * A structure that is closing finishes what it has begun and takes nothing new, from another
+     * structure on its thread either.
+     */
+    @Test
+    void shouldRefuseATaskToAStructureClosingOnTheSameThread() {
+        final Structure other = runtime.newStructure();
+
+        final CompletableFuture<Void> late = structure.submit(() -> {
+            other.close();
+            return other.run(() -> other.createNode("ingest-0", "pod"));
+        }).join();
+
+        assertThrows(CompletionException.class, late::join);
     }
 
     @Test

@@ -16,7 +16,7 @@ import java.util.function.Consumer;
  * sum as children change, come and go, and says how many summands it is made of - a sum over
  * some that have said nothing yet is not the whole of it.
  */
-public final class B07Derive {
+public final class B08Derive {
 
     public static void main(final String[] args) {
         run(System.out::println);
@@ -86,6 +86,7 @@ public final class B07Derive {
                               final Node... groups) {
         for (final Node group : groups) {
             final Map<String, Object> held = structure.snapshotObject(group.id()).join();
+            // Beside a fold, how many of its summands are known and how many there are.
             out.accept("  " + held.get("$name")
                     + " backlog=" + held.getOrDefault("backlog", "-")
                     + " (" + held.get("backlog.known") + " of " + held.get("backlog.total") + ")"
@@ -93,6 +94,6 @@ public final class B07Derive {
         }
     }
 
-    private B07Derive() {
+    private B08Derive() {
     }
 }

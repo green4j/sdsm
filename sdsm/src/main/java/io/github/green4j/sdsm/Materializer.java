@@ -7,7 +7,8 @@ package io.github.green4j.sdsm;
  * graph around what it is writing.
  * <p>
  * It is called once for an observation whose version assembly has not materialized yet, and
- * not at all for one repeating a version it already has.
+ * not at all for one repeating a version it already has, unless more is wanted now of what that
+ * version reached.
  *
  * @param <O> what it materializes
  */

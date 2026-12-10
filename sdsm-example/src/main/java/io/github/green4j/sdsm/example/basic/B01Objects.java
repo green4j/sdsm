@@ -61,16 +61,17 @@ public final class B01Objects {
             out.accept("outputs of ingest " + Arrays.toString(
                     structure.nodePorts(ingest.id(), ObjectKind.OUTPUT).join()));
 
-            // A selector picks objects by kind and property; the same language selects a view.
-            out.accept("ready services " + structure.query("node[ready=true]").join());
+            // A link made by hand is moved by hand: one end goes to another port of the same side.
+            final Output spare = structure.submit(() -> structure.addOutput(ingest.id(), "spare", "tcp")).join();
+            structure.run(() -> structure.retargetLinkFrom(link.id(), spare.id())).join();
+            out.accept("moved  " + structure.snapshotObject(link.id()).join());
 
             structure.run(() -> structure.removeProperty(ingest.id(), version)).join();
             out.accept("without a version " + structure.snapshotObject(ingest.id()).join());
 
             // Removing a node takes its ports with it, and every link touching them.
             structure.run(() -> structure.remove(store.id())).join();
-            out.accept("after the store is removed " + Arrays.toString(
-                    structure.matchedObjectIds("*").join()));
+            out.accept("after the store is removed, spare " + structure.snapshotObject(spare.id()).join());
         }
     }
 

@@ -49,8 +49,8 @@ propertyValue         = quotedString | bareword ;
 
 identifier            = bareIdentifier | quotedString ;
 bareIdentifier        = identifierStart , { identifierPart } ;
-identifierStart       = letter | "_" ;
-identifierPart        = letter | digit | "_" | "-" | "." ;
+identifierStart       = letter | "_" | "$" ;
+identifierPart        = letter | digit | "_" | "-" | "." | "$" ;
 
 bareword              = barewordChar , { barewordChar } ;
 barewordChar          = letter | digit | "_" | "-" | "." ;
@@ -69,7 +69,7 @@ digit                 = ? a Unicode digit ? ;
 (* whitespace is allowed between any two tokens *)
 ```
 
-`under`, `between` and `touching` are keywords only when a `(` follows them.
+`under`, `between`, `touching` and `on` are keywords only when a `(` follows them.
 
 ### Semantics
 
@@ -89,7 +89,7 @@ digit                 = ? a Unicode digit ? ;
 
 `[key OP value]` reads the property `key` of the object. The key is any property, including the
 intrinsic ones every object answers from its own fields - listed in the
-[top-level README](../README.md#9-reserved-properties-and-stable-identity). `[key]` holds an
+[top-level README](../README.md#intrinsic-keys). `[key]` holds an
 object that has a value under `key`, whatever it is.
 
 A port that declares several addresses is compared one address at a time:
@@ -166,7 +166,7 @@ leaves green.
 
 #### Quoting and escapes
 
-A key or a value that is not a bare identifier or bareword - spaces, brackets, operators, payments,
+A key or a value that is not a bare identifier or bareword - spaces, brackets, operators, `,`, `&`,
 `:`, `/`, `+` - is quoted. Inside a quoted string exactly two escapes are recognised: the quote
 that opened it, and `\\`.
 

@@ -26,6 +26,7 @@ public abstract class StructureObject {
     private final PropertyStore properties = new PropertyStore();
 
     private byte requiredLevel = (byte) DetailLevel.FINE.ordinal();
+    private long raisedAt;
 
     private Derivation[] derivations;
 
@@ -84,12 +85,27 @@ public abstract class StructureObject {
         return requiredLevel;
     }
 
-    boolean requireLevel(final int ordinal) {
+    /**
+     * @param ordinal what is wanted of it now
+     * @param rise    the structure's count of rises, taken if this is one
+     * @return whether that is a change
+     */
+    boolean requireLevel(final int ordinal, final long rise) {
         if (requiredLevel == ordinal) {
             return false;
         }
+        if (ordinal > requiredLevel) {
+            raisedAt = rise;
+        }
         requiredLevel = (byte) ordinal;
         return true;
+    }
+
+    /**
+     * @return when more was last wanted of it, by the structure's count of rises
+     */
+    long raisedAt() {
+        return raisedAt;
     }
 
     PropertyStore properties() {

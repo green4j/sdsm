@@ -7,6 +7,9 @@ import org.junit.jupiter.api.Timeout;
 import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -36,10 +39,12 @@ class DemandTest {
     private static final class Pod implements Observation {
         private final String externalId;
         private final String version;
+        private final boolean fetched;
 
-        private Pod(final String externalId, final String version) {
+        private Pod(final String externalId, final String version, final boolean fetched) {
             this.externalId = externalId;
             this.version = version;
+            this.fetched = fetched;
         }
 
         @Override
@@ -67,6 +72,7 @@ class DemandTest {
         private final Map<String, DetailLevel> wanted = new ConcurrentHashMap<>();
         private Feed<Pod> feed;
         private volatile int observations;
+        private volatile int released;
 
         private Pods(final String... ids) {
             this.ids = ids;
@@ -96,6 +102,11 @@ class DemandTest {
             wanted.put(externalId.toString(), level);
         }
 
+        @Override
+        public void release(final Pod observation) {
+            released++;
+        }
+
         private DetailLevel told(final String externalId) {
             return wanted.getOrDefault(externalId, DetailLevel.FINE);
         }
@@ -111,7 +122,7 @@ class DemandTest {
                     continue;
                 }
                 observations++;
-                feed.observed(new Pod(id, "v" + round));
+                feed.observed(new Pod(id, "v" + round, told(id) == DetailLevel.FINE));
             }
         }
     }
@@ -121,7 +132,9 @@ class DemandTest {
         public void materialize(final Pod pod, final Emit emit) {
             final long node = emit.node(pod.externalId, pod.externalId, "pod");
             emit.setBoolean(node, emit.keys().idOf("ready"), true);
-            emit.setDouble(node, emit.keys().idOf("cpu"), CPU);
+            if (pod.fetched) {
+                emit.setDouble(node, emit.keys().idOf("cpu"), CPU);
+            }
         }
     }
 
@@ -216,6 +229,175 @@ class DemandTest {
     }
 
     /**
+     * A value dropped when it stopped being wanted comes back when it is wanted again, though
+     * the world, and so the version, has not changed.
+     */
+    @Test
+    void shouldFetchAgainWhatIsWantedAgain() {
+        final Pods source = new Pods("pod-1");
+        final Feed<Pod> feed = loop.attach(1, source, new Placement());
+        source.poll(1);
+        awaitState(feed, FeedState.CONVERGED);
+
+        structure.setInterest("window", Interest.of(DetailLevel.COARSE)).join();
+        structure.setInterest("window", Interest.of(DetailLevel.FINE)).join();
+        Await.until(() -> source.told("pod-1") == DetailLevel.FINE);
+        source.poll(1);
+
+        Await.until(() -> hasCpu("pod-1"));
+    }
+
+    /**
+     * Wanting more of everything costs a stamp per object, not a look at every observation for
+     * each of them; what is wanted is fetched at the next round.
+     */
+    @Test
+    void shouldWantMoreOfEverythingAtTheCostOfTheThings() {
+        final String[] ids = new String[40_000];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = "pod-" + i;
+        }
+        final Pods source = new Pods(ids);
+        final Feed<Pod> feed = loop.attach(1, source, new Placement());
+        source.poll(1);
+        awaitState(feed, FeedState.CONVERGED);
+
+        final long began = System.nanoTime();
+        structure.setInterest("window", Interest.of(DetailLevel.COARSE)).join();
+        structure.setInterest("window", Interest.of(DetailLevel.FINE)).join();
+        assertTrue(System.nanoTime() - began < TimeUnit.SECONDS.toNanos(2), "demand cost a scan");
+
+        Await.until(() -> source.told(ids[ids.length - 1]) == DetailLevel.FINE);
+        source.poll(1);
+        Await.until(() -> count("node[cpu=1.0]") == ids.length);
+    }
+
+    /**
+     * An observation the source made before it was told more is wanted brings less than is
+     * wanted: the one it makes once told is written, though its version is the same.
+     */
+    @Test
+    void shouldWriteWhatIsFetchedOnceToldNotWhatWasSeenBefore() throws InterruptedException {
+        final Pods source = new Pods("pod-1");
+        final Feed<Pod> feed = loop.attach(1, source, new Placement());
+        source.poll(1);
+        awaitState(feed, FeedState.CONVERGED);
+        structure.setInterest("window", Interest.of(DetailLevel.COARSE)).join();
+        Await.until(() -> source.told("pod-1") == DetailLevel.COARSE);
+
+        final CountDownLatch held = holdTheLoop();
+        source.look(1);
+        structure.setInterest("window", Interest.of(DetailLevel.FINE)).join();
+        held.countDown();
+        Await.until(() -> source.told("pod-1") == DetailLevel.FINE);
+        structure.submit(() -> null).join();
+        assertFalse(hasCpu("pod-1"), "seen before it was told");
+        source.poll(1);
+
+        Await.until(() -> hasCpu("pod-1"));
+    }
+
+    /**
+     * A fetch under way when the source is told brings what was wanted when it began: offered
+     * after the telling, it is still less than is wanted, and the next round writes the rest.
+     */
+    @Test
+    void shouldWriteWhatIsFetchedOnceToldNotWhatWasUnderWay() {
+        final Pods source = new Pods("pod-1");
+        final Feed<Pod> feed = loop.attach(1, source, new Placement());
+        source.poll(1);
+        awaitState(feed, FeedState.CONVERGED);
+        structure.setInterest("window", Interest.of(DetailLevel.COARSE)).join();
+        Await.until(() -> source.told("pod-1") == DetailLevel.COARSE);
+        final int seen = source.released;
+        source.poll(1);
+        Await.until(() -> source.released == seen + 1);
+
+        final Pod underWay = new Pod("pod-1", "v1", false);
+        structure.setInterest("window", Interest.of(DetailLevel.FINE)).join();
+        Await.until(() -> source.told("pod-1") == DetailLevel.FINE);
+        final int released = source.released;
+        source.feed.observed(underWay);
+        Await.until(() -> source.released == released + 1);
+        assertFalse(hasCpu("pod-1"), "fetched before it was told");
+        source.poll(1);
+
+        Await.until(() -> hasCpu("pod-1"));
+    }
+
+    /**
+     * A source that completes no round after a rise still stops having a version materialized
+     * again once what it fetched knowing all it was told is in.
+     */
+    @Test
+    void shouldSettleASourceWithoutRoundsAfterARise() throws InterruptedException {
+        final Pods source = new Pods("pod-1");
+        final AtomicInteger materialized = new AtomicInteger();
+        final Placement placement = new Placement();
+        final Feed<Pod> feed = loop.attach(1, source, new Materializer<Pod>() {
+            @Override
+            public void materialize(final Pod pod, final Emit emit) {
+                materialized.incrementAndGet();
+                placement.materialize(pod, emit);
+            }
+        });
+        source.poll(1);
+        awaitState(feed, FeedState.CONVERGED);
+        structure.setInterest("window", Interest.of(DetailLevel.COARSE)).join();
+        structure.setInterest("window", Interest.of(DetailLevel.FINE)).join();
+        final CountDownLatch told = new CountDownLatch(1);
+        loop.execute(told::countDown);  // behind the telling, on the loop's one thread
+        told.await();
+        final int before = materialized.get();
+
+        for (int i = 0; i < 10; i++) {
+            final int released = source.released;
+            source.look(1);
+            Await.until(() -> source.released == released + 1);
+        }
+
+        assertTrue(hasCpu("pod-1"));
+        assertEquals(2, materialized.get() - before, "once seen before it knew, once knowing");
+    }
+
+    private CountDownLatch holdTheLoop() {
+        final CountDownLatch held = new CountDownLatch(1);
+        loop.execute(() -> {
+            try {
+                held.await();
+            } catch (final InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        return held;
+    }
+
+    /**
+     * What an observation brings reaches past its own node; what is wanted again of a port is
+     * fetched again too, though the port has no observation of its own.
+     */
+    @Test
+    void shouldFetchAgainWhatIsWantedAgainOfAPort() {
+        final Pods source = new Pods("pod-1");
+        final Feed<Pod> feed = loop.attach(1, source, new Materializer<Pod>() {
+            @Override
+            public void materialize(final Pod pod, final Emit emit) {
+                final long node = emit.node(pod.externalId, pod.externalId, "pod");
+                emit.setDouble(emit.output(node, "metrics", "http"), emit.keys().idOf("cpu"), CPU);
+            }
+        });
+        source.poll(1);
+        awaitState(feed, FeedState.CONVERGED);
+        final long port = structure.matchedObjectIds("output").join()[0];
+
+        structure.setInterest("window", Interest.of(DetailLevel.COARSE)).join();
+        structure.setInterest("window", Interest.of(DetailLevel.COARSE).at(port, DetailLevel.FINE)).join();
+        source.poll(1);
+
+        Await.until(() -> count("output[cpu=1.0]") == 1);
+    }
+
+    /**
      * I4: a value below the level it is supplied at is unknown, and a predicate does not
      * match what is unknown - either way round.
      */
@@ -269,6 +451,7 @@ class DemandTest {
 
         structure.setInterest("away", Interest.of(DetailLevel.COARSE)).join();
         structure.setInterest("showing", Interest.of(DetailLevel.FINE)).join();
+        Await.until(() -> source.told("pod-1") == DetailLevel.FINE);
         source.poll(2);
         Await.until(() -> hasCpu("pod-1"));
 

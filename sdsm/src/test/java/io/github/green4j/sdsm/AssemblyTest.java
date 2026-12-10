@@ -341,6 +341,30 @@ class AssemblyTest {
     }
 
     /**
+     * A round said whole while the source was blind sweeps nothing, and is over all the same:
+     * what it saw is not taken for seen in the round after.
+     */
+    @Test
+    void shouldBeginANewRoundAfterOneThatWasStale() {
+        final Pushed source = new Pushed();
+        final Feed<Pod> feed = loop.attach(1, source, new Placement("eu-de", "eu-de-1"));
+        source.see("pod-1", "v1", AREA_A);
+        source.see("pod-2", "v1", AREA_A);
+        feed.complete(AREA_A);
+        awaitState(feed, FeedState.CONVERGED);
+
+        feed.unavailable(new IllegalStateException("datadog is down"));
+        source.see("pod-1", "v2", AREA_A);
+        feed.complete(AREA_A);
+        feed.available();
+        source.see("pod-2", "v1", AREA_A);
+        feed.complete(AREA_A);
+
+        Await.until(() -> objectWithExternalId("pod-1") == null);
+        assertNotNull(objectWithExternalId("pod-2"));
+    }
+
+    /**
      * The phase criterion, second half: one region going stale is nothing to the other, which
      * goes on converging and sweeping on its own loop.
      */

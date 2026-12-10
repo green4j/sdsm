@@ -1,9 +1,9 @@
 package io.github.green4j.sdsm;
 
 /**
- * How much of a thing is wanted. Demand runs the other way from everything else here: the
- * display says what it is looking at, and a source that pays for what it fetches stops paying
- * for what nobody is looking at.
+ * How much of a thing is wanted. A client says it through an interest, the structure tells
+ * the sources the highest any client says, and a source that pays for what it fetches stops
+ * paying for what nobody wants.
  */
 public enum DetailLevel {
 

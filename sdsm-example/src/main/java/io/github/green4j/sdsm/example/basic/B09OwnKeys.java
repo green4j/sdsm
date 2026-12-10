@@ -15,7 +15,7 @@ import java.util.function.Consumer;
  * and the structure folds them into the one a display reads - which a parent can then fold
  * like any other.
  */
-public final class B08OwnKeys {
+public final class B09OwnKeys {
 
     private static final int BROKER = 1;
     private static final int EXPORTER = 2;
@@ -44,6 +44,8 @@ public final class B08OwnKeys {
             }).join();
             print(structure, out, orders, shipments, cluster);
 
+            // A task can name its writer by the caller's own number; the structure keeps it with
+            // every property the task writes, so each writer can tell what it answers for.
             out.accept("-- the broker answers");
             structure.run(BROKER, () -> {
                 structure.setLong(orders.id(), byBroker, 100L);
@@ -57,6 +59,9 @@ public final class B08OwnKeys {
                 structure.setLong(shipments.id(), byExporter, 10L);
             }).join();
             print(structure, out, orders, shipments, cluster);
+            out.accept("backlog.broker of orders is written by "
+                    + structure.submit(() -> orders.sourceOf(byBroker)).join()
+                    + ", backlog.exporter by " + structure.submit(() -> orders.sourceOf(byExporter)).join());
 
             out.accept("-- the exporter no longer answers on orders");
             structure.run(EXPORTER, () -> structure.removeProperty(orders.id(), byExporter))
@@ -78,6 +83,6 @@ public final class B08OwnKeys {
                 .join().getOrDefault("backlog", "-"));
     }
 
-    private B08OwnKeys() {
+    private B09OwnKeys() {
     }
 }

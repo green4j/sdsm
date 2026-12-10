@@ -67,25 +67,11 @@ public final class Structure {
     private final LongObjectMap<StructureObject> objectsById = new LongObjectMap<>();
     private final TextObjectMap<StructureObject> objectsByExternalId = new TextObjectMap<>();
 
-    private final Domains domains = Domains.OF_PROCESS;
-
     /**
      * Address index: one address -> the ids of every port declaring it, either side.
      */
     private final TextObjectMap<LongSet> portIdsByAddress = new TextObjectMap<>();
 
-    /**
-     * Route index: one domain -> the ids of the ports looking for an address in it, the side
-     * a route is opened for.
-     */
-    private final LongObjectMap<LongSet> requiringPortIdsByDomain = new LongObjectMap<>();
-
-    /**
-     * The cross-domain pairs a link may span, packed requiring domain over providing
-     * domain. A domain always reaches itself and what belongs to no domain, so only crossings
-     * between named ones are held here.
-     */
-    private final LongSet allowedRoutes = new LongSet();
     private volatile View[] views = NO_VIEWS;
     private final LongObjectMap<View> viewsById = new LongObjectMap<>();
     private volatile Grouping[] groupings = new Grouping[0];
@@ -103,9 +89,8 @@ public final class Structure {
     private volatile DemandListener[] demandListeners = NO_DEMAND_LISTENERS;
 
     /**
-     * Link indexes for O(1) cascade removal and retargeting.
-     * inputId  -> set of linkIds where link.toInput  == input
-     * outputId -> set of linkIds where link.fromOutput == output
+     * The links into each input and out of each output: a port that goes or is retargeted finds
+     * its links without a look at every link.
      */
     private final LongObjectMap<LongSet> linksByToInputId = new LongObjectMap<>();
     private final LongObjectMap<LongSet> linksByFromOutputId = new LongObjectMap<>();
@@ -145,17 +130,17 @@ public final class Structure {
     private final LongCounts claims = new LongCounts();
 
     private int taskDepth;
+    private long demandRises;
     private int currentSourceId = NO_SOURCE;
 
     /**
-     * Tracks outstanding futures so they can be completed on shutdown.
+     * Futures of tasks not run yet: closing fails them, as the worker may never run them.
      */
     private final Set<CompletableFuture<?>> outstandingFutures =
             ConcurrentHashMap.newKeySet();
 
     /**
-     * Atomic lifecycle state machine.
-     * Transitions: RUNNING -> CLOSING -> CLOSED (one-way only).
+     * RUNNING, then CLOSING, then CLOSED, and never back.
      */
     private final AtomicInteger lifecycleState = new AtomicInteger(STATE_RUNNING);
 
@@ -172,13 +157,6 @@ public final class Structure {
      */
     public PropertyKeys propertyKeys() {
         return propertyKeys;
-    }
-
-    /**
-     * @return the domain dictionary: domain names in, ids out, the same for every structure
-     */
-    public Domains domains() {
-        return domains;
     }
 
     /**
@@ -206,14 +184,6 @@ public final class Structure {
         return parentsByChild.get(childId);
     }
 
-    private void indexMemberAdd(final long childId, final long parentId) {
-        addToIndex(parentsByChild, childId, parentId);
-    }
-
-    private void indexMemberRemove(final long childId, final long parentId) {
-        removeFromIndex(parentsByChild, childId, parentId);
-    }
-
     /**
      * Drops a parent being removed from the reverse index of each of its direct members
      * and tells the views their membership changed. Runs before the parent leaves the index.
@@ -223,7 +193,7 @@ public final class Structure {
     private void releaseChildrenOf(final Node parent) {
         final long[] childIds = parent.childIds();
         for (int i = 0; i < childIds.length; i++) {
-            indexMemberRemove(childIds[i], parent.id());
+            removeFromIndex(parentsByChild, childIds[i], parent.id());
             emitLeftIfPresent(childIds[i], parent);
         }
     }
@@ -298,21 +268,19 @@ public final class Structure {
         final RejectedExecutionException shutdownException =
                 new RejectedExecutionException("Structure has been closed");
 
+        final Runnable finish = new Runnable() {
+            @Override
+            public void run() {
+                terminateAllViews(shutdownException);
+                clearStateForGc();
+                lifecycleState.set(STATE_CLOSED);
+                completeAllOutstanding(shutdownException);
+            }
+        };
         try {
-            worker.execute(new Runnable() {
-                @Override
-                public void run() {
-                    terminateAllViews(shutdownException);
-                    clearStateForGc();
-                    lifecycleState.set(STATE_CLOSED);
-                    completeAllOutstanding(shutdownException);
-                }
-            });
+            worker.execute(finish);
         } catch (final RejectedExecutionException rejected) {
-            terminateAllViews(shutdownException);
-            clearStateForGc();
-            lifecycleState.set(STATE_CLOSED);
-            completeAllOutstanding(shutdownException);
+            finish.run();
         }
     }
 
@@ -337,8 +305,6 @@ public final class Structure {
         linksByFromOutputId.clear();
         parentsByChild.clear();
         portIdsByAddress.clear();
-        requiringPortIdsByDomain.clear();
-        allowedRoutes.clear();
         foldedKeys = new int[0];
         ownFoldedKeys = new int[0];
         claims.clear();
@@ -361,9 +327,6 @@ public final class Structure {
                 at = i;
                 break;
             }
-        }
-        if (at < 0) {
-            return;
         }
         final View[] shrunk = new View[current.length - 1];
         System.arraycopy(current, 0, shrunk, 0, at);
@@ -398,6 +361,15 @@ public final class Structure {
 
     public boolean isClosed() {
         return lifecycleState.get() != STATE_RUNNING;
+    }
+
+    /**
+     * @return whether the caller is on this structure's thread, in a task of this structure or
+     *         of another one sharing the thread
+     */
+    private boolean isOnWorker() {
+        final Structure current = CURRENT_EXECUTING_STRUCTURE.get();
+        return current != null && current.worker == worker;
     }
 
     private boolean isOnOwnWorkerThread() {
@@ -448,8 +420,14 @@ public final class Structure {
     private <ResultType> CompletableFuture<ResultType> submitScoped(
             final int sourceId,
             final Supplier<ResultType> task) {
-        if (isOnOwnWorkerThread()) {
-            return runNested(sourceId, task);
+        if (isOnWorker()) {
+            final Structure current = CURRENT_EXECUTING_STRUCTURE.get();
+            CURRENT_EXECUTING_STRUCTURE.set(this);  // queued, it waits for the task waiting on it
+            try {
+                return runNested(sourceId, task);
+            } finally {
+                CURRENT_EXECUTING_STRUCTURE.set(current);
+            }
         }
 
         final CompletableFuture<ResultType> futureResult = new CompletableFuture<>();
@@ -622,7 +600,9 @@ public final class Structure {
     private <ResultType> CompletableFuture<ResultType> runNested(final int sourceId,
                                                                  final Supplier<ResultType> task) {
         final CompletableFuture<ResultType> futureResult = new CompletableFuture<>();
-        if (lifecycleState.get() == STATE_CLOSED) {
+        final int state = lifecycleState.get();
+        if (state == STATE_CLOSED || state != STATE_RUNNING && taskDepth == 0) {
+            // a closing structure finishes the tasks it has begun and begins none
             futureResult.completeExceptionally(
                     new RejectedExecutionException("Structure is closed"));
             return futureResult;
@@ -677,11 +657,18 @@ public final class Structure {
     }
 
     /**
-     * Hands every view what it owes, without waiting for a delivery interval to come round.
+     * Hands every view what it owes, without waiting for a delivery interval to come round. Not
+     * from inside a task: what a task changes is one batch.
      *
-     * @return future completed when every pending view has been drained
+     * @return future completed when every view has handed over what it owes, as far as the
+     *         delivery ring has room
      */
     public CompletableFuture<Void> flushAll() {
+        if (isOnWorker() && taskDepth > 0) {
+            throw new IllegalStateException(
+                    "What a task changes reaches subscribers as one batch; "
+                            + "flush once the task has returned");
+        }
         final Supplier<Void> task = new Supplier<Void>() {
             @Override
             public Void get() {
@@ -813,17 +800,17 @@ public final class Structure {
     /**
      * Makes a view: a live set of objects, a selector's, with the ports of the links among them,
      * delivered to its subscribers as they change. A view watches the structure and is not
-     * part of it.
+     * part of it, and asks no source for anything: that is {@link #setInterest}.
      *
-     * @param viewName               what to call it
-     * @param selectorText           what it holds
-     * @param propertyKeysOfInterest which properties it carries, or null or empty for all
-     * @param deliveryPolicy         how often it delivers
+     * @param viewName       what to call it
+     * @param selectorText   what it holds
+     * @param propertyKeys   which properties it carries, or null or empty for all
+     * @param deliveryPolicy how often it delivers
      * @return the view
      */
     public CompletableFuture<View> createView(final String viewName,
                                               final String selectorText,
-                                              final Set<String> propertyKeysOfInterest,
+                                              final Set<String> propertyKeys,
                                               final DeliveryPolicy deliveryPolicy) {
         return submit(new Supplier<View>() {
             @Override
@@ -833,7 +820,7 @@ public final class Structure {
                 }
                 final long id = globalIdCounter.getAndIncrement();
                 final View newView = new View(id, viewName, selectorText,
-                        propertyKeysOfInterest, deliveryPolicy, Structure.this);
+                        propertyKeys, deliveryPolicy, Structure.this);
                 addView(newView);
                 versionCounter.incrementAndGet();
                 rebuildViewMembership(newView);
@@ -857,7 +844,8 @@ public final class Structure {
     }
 
     /**
-     * Removes a view; its subscribers are told it has gone.
+     * Removes a view; its subscribers are told it has gone, and what it still owed them is not
+     * sent.
      *
      * @param viewId the view
      * @return completes when it is gone
@@ -866,24 +854,14 @@ public final class Structure {
         return run(new Runnable() {
             @Override
             public void run() {
-                final View view = viewsById.get(viewId);
-                if (view == null) {
-                    return;
-                }
-                view.terminateSubscribers(new IllegalStateException("View removed from structure"));
-                removeView(view);
+                final View view = requireView(viewId);
+                removeView(view);       // first, so what the subscribers do on being told finds none
                 versionCounter.incrementAndGet();
+                view.terminateSubscribers(new IllegalStateException("View removed from structure"));
             }
         });
     }
 
-    /**
-     * Sets a whole-number property. Runs inside a task.
-     *
-     * @param objectId object to write to
-     * @param keyId    property key id, from {@link #propertyKeys()}
-     * @param value    the value
-     */
     public void setLong(final long objectId, final int keyId, final long value) {
         final StructureObject target = requireWritableProperty(objectId, keyId);
         final boolean folded = foldedBefore(target, keyId);
@@ -892,13 +870,6 @@ public final class Structure {
         }
     }
 
-    /**
-     * Sets a fractional property. Runs inside a task.
-     *
-     * @param objectId object to write to
-     * @param keyId    property key id, from {@link #propertyKeys()}
-     * @param value    the value
-     */
     public void setDouble(final long objectId, final int keyId, final double value) {
         final StructureObject target = requireWritableProperty(objectId, keyId);
         final boolean folded = foldedBefore(target, keyId);
@@ -907,13 +878,6 @@ public final class Structure {
         }
     }
 
-    /**
-     * Sets a flag property. Runs inside a task.
-     *
-     * @param objectId object to write to
-     * @param keyId    property key id, from {@link #propertyKeys()}
-     * @param value    the value
-     */
     public void setBoolean(final long objectId, final int keyId, final boolean value) {
         final StructureObject target = requireWritableProperty(objectId, keyId);
         final boolean folded = foldedBefore(target, keyId);
@@ -923,8 +887,7 @@ public final class Structure {
     }
 
     /**
-     * Sets a text property. The structure keeps the string it is given.
-     * Runs inside a task.
+     * Null removes the property. The structure keeps the string it is given.
      *
      * @param objectId object to write to
      * @param keyId    property key id, from {@link #propertyKeys()}
@@ -941,12 +904,6 @@ public final class Structure {
         }
     }
 
-    /**
-     * Drops a property. Runs inside a task.
-     *
-     * @param objectId object to write to
-     * @param keyId    property key id, from {@link #propertyKeys()}
-     */
     public void removeProperty(final long objectId, final int keyId) {
         final StructureObject target = requireWritableProperty(objectId, keyId);
         final boolean folded = foldedBefore(target, keyId);
@@ -956,33 +913,13 @@ public final class Structure {
     }
 
     /**
-     * Re-states every property of an object to the views holding it, without changing any.
-     * Runs inside a task.
-     *
-     * @param objectId object to re-state
-     */
-    public void touch(final long objectId) {
-        requireTask();
-        final StructureObject target = requireObject(objectId);
-        versionCounter.incrementAndGet();
-        final View[] snapshot = views;
-        for (int i = 0; i < snapshot.length; i++) {
-            final View view = snapshot[i];
-            if (view.matchedObjectIds().contains(objectId)) {
-                view.markEveryPropertyDirty(target);
-            }
-        }
-        recheck(target);
-    }
-
-    /**
      * Says what one client wants, replacing whatever it wanted before. Demand is the highest
      * level any client asks for, so a thing one window has collapsed stays whole while
      * another window is showing it.
      *
      * @param client   the caller's own name for the client
      * @param interest what it wants
-     * @return done when the sources have been told
+     * @return done when the structure wants it; each source is told on its loop
      */
     public CompletableFuture<Void> setInterest(final CharSequence client,
                                                final Interest interest) {
@@ -1014,7 +951,7 @@ public final class Structure {
      * has spoken again and everything is wanted whole.
      *
      * @param client the caller's own name for the client
-     * @return done when the sources have been told
+     * @return done when the structure has forgotten it; each source is told on its loop
      */
     public CompletableFuture<Void> clearInterest(final CharSequence client) {
         if (isBlank(client)) {
@@ -1060,9 +997,30 @@ public final class Structure {
 
     private void applyDemandTo(final StructureObject object) {
         final int wanted = demandedLevel(object.id());
-        if (object.requireLevel(wanted)) {
+        if (object.requireLevel(wanted, demandRises + 1)) {
+            if (object.raisedAt() > demandRises) {
+                demandRises++;
+            }
             announceDemand(object, wanted);
         }
+    }
+
+    /**
+     * @return how many times more has been wanted of an object: what a feed compares its last
+     *         look against
+     */
+    long demandRises() {
+        return demandRises;
+    }
+
+    /**
+     * @param objectId an object
+     * @param since    a count of rises
+     * @return whether more has been wanted of it since
+     */
+    boolean raisedSince(final long objectId, final long since) {
+        final StructureObject object = objectsById.get(objectId);
+        return object != null && object.raisedAt() > since;
     }
 
     private int demandedLevel(final long objectId) {
@@ -1191,63 +1149,35 @@ public final class Structure {
      * requires the same address, whichever of the two was declared first, and takes it away
      * when either declaration goes. The address is one opaque text: it is compared whole and
      * never read into, so whoever writes it decides what it is made of.
-     * Runs inside a task.
      *
      * @param portId  the input or output the thing is reachable at
      * @param address the address, spelled as the world that owns it spells it
      */
     public void provide(final long portId, final CharSequence address) {
-        declareAddress(portId, address, Domains.NO_DOMAIN, Role.PROVIDE);
-    }
-
-    /**
-     * Provides an address in one copy of the world: blue and green publish under the same
-     * names, and the domain is what tells their addresses apart.
-     *
-     * @param portId   the input or output the thing is reachable at
-     * @param address  the address
-     * @param domainId the copy of the world it is reachable in
-     */
-    public void provide(final long portId, final CharSequence address, final int domainId) {
-        declareAddress(portId, address, domainId, Role.PROVIDE);
+        declareAddress(portId, address, Role.PROVIDE);
     }
 
     /**
      * Says a port is looking for whatever is reachable at an address. Nothing has to be
      * there yet: the link appears when something provides it.
-     * Runs inside a task.
      *
      * @param portId  the input or output looking for it
      * @param address the address it is looking for
      */
     public void require(final long portId, final CharSequence address) {
-        declareAddress(portId, address, Domains.NO_DOMAIN, Role.REQUIRE);
-    }
-
-    /**
-     * Requires an address from one copy of the world. Which copy answers is the provider's
-     * to say, so a requirer reaches its own domain, and another only where a route allows.
-     *
-     * @param portId   the input or output looking for it
-     * @param address  the address it is looking for
-     * @param domainId the copy of the world it is looking from
-     */
-    public void require(final long portId, final CharSequence address, final int domainId) {
-        declareAddress(portId, address, domainId, Role.REQUIRE);
+        declareAddress(portId, address, Role.REQUIRE);
     }
 
     /**
      * Provides several addresses at one port, each matched on its own, in place of whatever it
      * declared: a port that answers for many things meets each of their requirers. Declaring
      * none withdraws.
-     * Runs inside a task.
      *
      * @param portId    the input or output they are reachable at
      * @param addresses the addresses, in any order
-     * @param domainId  the copy of the world they are reachable in
      */
-    public void provide(final long portId, final Collection<? extends CharSequence> addresses, final int domainId) {
-        declareAddresses(portId, addresses, domainId, Role.PROVIDE);
+    public void provide(final long portId, final Collection<? extends CharSequence> addresses) {
+        declareAddresses(portId, addresses, Role.PROVIDE);
     }
 
     /**
@@ -1255,19 +1185,16 @@ public final class Structure {
      * declared: an input that reads many streams of a store meets the output of each, and a
      * changed set redraws only the links of the addresses that came or went. Requiring none
      * withdraws.
-     * Runs inside a task.
      *
      * @param portId    the input or output looking for them
      * @param addresses the addresses, in any order
-     * @param domainId  the copy of the world it is looking from
      */
-    public void require(final long portId, final Collection<? extends CharSequence> addresses, final int domainId) {
-        declareAddresses(portId, addresses, domainId, Role.REQUIRE);
+    public void require(final long portId, final Collection<? extends CharSequence> addresses) {
+        declareAddresses(portId, addresses, Role.REQUIRE);
     }
 
     /**
      * Withdraws whatever a port declared, taking the links drawn from it with it.
-     * Runs inside a task.
      *
      * @param portId the input or output
      */
@@ -1279,33 +1206,28 @@ public final class Structure {
     /**
      * @param portId    port declaring
      * @param address   what it provides or requires
-     * @param domainId  which copy of the world
      * @param role      whether the address is offered or looked for
      */
     private void declareAddress(final long portId,
                                 final CharSequence address,
-                                final int domainId,
                                 final Role role) {
         requireTask();
         if (isBlank(address)) {
             throw new IllegalArgumentException("address must not be null or blank");
         }
-        domains.requireKnown(domainId);
         final Port port = requirePort(portId);
-        if (port.declaration() != null && port.declaration().sameAs(address, role, domainId)) {
+        if (port.declaration() != null && port.declaration().sameAs(address, role)) {
             return;                     // an observation repeating itself costs nothing
         }
-        declare(port, new String[] {address.toString()}, domainId, role);
+        declare(port, new String[] {address.toString()}, role);
     }
 
     private void declareAddresses(final long portId,
                                   final Collection<? extends CharSequence> addresses,
-                                  final int domainId,
                                   final Role role) {
         requireTask();
-        domains.requireKnown(domainId);
         final Port port = requirePort(portId);
-        if (port.declaration() != null && port.declaration().sameAs(addresses, role, domainId)) {
+        if (port.declaration() != null && port.declaration().sameAs(addresses, role)) {
             return;
         }
         final String[] made = new String[addresses.size()];
@@ -1326,26 +1248,25 @@ public final class Structure {
         if (count == 0) {
             withdrawAddress(port);
         } else {
-            declare(port, count == made.length ? made : Arrays.copyOf(made, count), domainId, role);
+            declare(port, count == made.length ? made : Arrays.copyOf(made, count), role);
         }
     }
 
     /**
-     * Keeps the links of the addresses the port still declares: with the same role in the same
-     * domain only those of the addresses that went are taken away and of those that came drawn.
+     * Keeps the links of the addresses the port still declares: with the same role only those of
+     * the addresses that went are taken away and of those that came drawn.
      *
      * @param port      the port
      * @param addresses sorted, each once
-     * @param domainId  the copy of the world
      * @param role      what it does with them
      */
-    private void declare(final Port port, final String[] addresses, final int domainId, final Role role) {
+    private void declare(final Port port, final String[] addresses, final Role role) {
         final Port.Declaration held = port.declaration();
-        if (held != null && held.role == role && held.domainId == domainId) {
+        if (held != null && held.role == role) {
             if (Arrays.equals(held.addresses, addresses)) {
                 return;
             }
-            final Port.Declaration made = new Port.Declaration(addresses, role, domainId, domains.nameOf(domainId));
+            final Port.Declaration made = new Port.Declaration(addresses, role);
             for (final String address : held.addresses) {
                 if (!made.declares(address)) {
                     removeDerivedLinksAt(port, address);
@@ -1364,15 +1285,7 @@ public final class Structure {
             return;
         }
         withdrawAddress(port);
-        port.declare(new Port.Declaration(addresses, role, domainId, domains.nameOf(domainId)));
-        if (role == Role.REQUIRE) {
-            LongSet requiring = requiringPortIdsByDomain.get(domainId);
-            if (requiring == null) {
-                requiring = new LongSet();
-                requiringPortIdsByDomain.put(domainId, requiring);
-            }
-            requiring.add(port.id());
-        }
+        port.declare(new Port.Declaration(addresses, role));
         for (final String address : addresses) {
             indexAddress(port, address);
         }
@@ -1424,7 +1337,6 @@ public final class Structure {
     private void markDeclarationDirty(final Port port) {
         markDirtyInAllViews(port, PropertyKeys.ADDRESS);
         markDirtyInAllViews(port, PropertyKeys.ROLE);
-        markDirtyInAllViews(port, PropertyKeys.DOMAIN);
     }
 
     private void forgetAddress(final StructureObject target) {
@@ -1437,15 +1349,6 @@ public final class Structure {
         }
         for (final String address : port.declaration().addresses) {
             unindexAddress(port, address);
-        }
-        if (port.role() == Role.REQUIRE) {
-            final LongSet requiring = requiringPortIdsByDomain.get(port.domain());
-            if (requiring != null) {
-                requiring.remove(port.id());
-                if (requiring.size() == 0) {
-                    requiringPortIdsByDomain.remove(port.domain());
-                }
-            }
         }
     }
 
@@ -1477,9 +1380,6 @@ public final class Structure {
         }
         final Port provider = left.role() == Role.PROVIDE ? left : right;
         final Port requirer = left.role() == Role.PROVIDE ? right : left;
-        if (!isRouteAllowed(requirer.domain(), provider.domain())) {
-            return;
-        }
         final boolean providerIsOutput = provider.kind() == ObjectKind.OUTPUT;
         final Output fromOutput = (Output) (providerIsOutput ? provider : requirer);
         final Input toInput = (Input) (providerIsOutput ? requirer : provider);
@@ -1509,119 +1409,6 @@ public final class Structure {
             if (candidate instanceof Link && ((Link) candidate).isDerived()
                     && (address == null || address.equals(candidate.name()))) {
                 cascadeRemoveSingle(candidate);
-            }
-        }
-    }
-
-    /**
-     * Lets requirers in one domain reach providers in another - the route that hands blue's
-     * traffic to green. A domain always reaches itself and what belongs to no domain, so only
-     * crossings between named ones are declared, and declaring one draws the links it newly permits.
-     *
-     * @param requiringDomain the domain looking for an address
-     * @param providingDomain the domain that may answer it
-     */
-    public void allowRoute(final int requiringDomain,
-                           final int providingDomain) {
-        requireTask();
-        domains.requireKnown(requiringDomain);
-        domains.requireKnown(providingDomain);
-        if (requiringDomain == providingDomain || providingDomain == Domains.NO_DOMAIN
-                || !allowedRoutes.add(routeKey(requiringDomain, providingDomain))) {
-            return;
-        }
-        linkAcrossRoute(requiringDomain, providingDomain);
-    }
-
-    /**
-     * Closes a route, taking with it the links that only it allowed.
-     *
-     * @param requiringDomain the domain that was looking
-     * @param providingDomain the domain that was answering
-     */
-    public void denyRoute(final int requiringDomain,
-                          final int providingDomain) {
-        requireTask();
-        if (!allowedRoutes.remove(routeKey(requiringDomain, providingDomain))) {
-            return;
-        }
-        unlinkAcrossRoute(requiringDomain, providingDomain);
-        versionCounter.incrementAndGet();
-    }
-
-    /**
-     * A requirer reaches its own copy of the world, and whatever belongs to no copy at all -
-     * the shared queue both colours read from. Reaching another copy takes a route, because
-     * which of them answers is not the requirer's to decide.
-     *
-     * @param requiringDomain the domain looking for an address
-     * @param providingDomain the domain offering it
-     * @return whether a link may span the two
-     */
-    private boolean isRouteAllowed(final int requiringDomain, final int providingDomain) {
-        return requiringDomain == providingDomain
-                || providingDomain == Domains.NO_DOMAIN
-                || allowedRoutes.contains(routeKey(requiringDomain, providingDomain));
-    }
-
-    private static long routeKey(final int requiringDomain, final int providingDomain) {
-        return ((long) requiringDomain << 32) | (providingDomain & 0xFFFFFFFFL);
-    }
-
-    /**
-     * Visits only what the route can join: the ports looking in one domain, and the ports
-     * declaring the same address as each of them.
-     *
-     * @param requiringDomain the domain of the side that has to be looking
-     * @param providingDomain the domain of the side that has to be offering
-     */
-    private void linkAcrossRoute(final int requiringDomain, final int providingDomain) {
-        final LongSet requiring = requiringPortIdsByDomain.get(requiringDomain);
-        if (requiring == null) {
-            return;
-        }
-        for (int i = 0; i < requiring.size(); i++) {
-            final Port requirer = (Port) objectsById.get(requiring.valueAt(i));
-            for (final String address : requirer.declaration().addresses) {
-                final LongSet peers = portIdsByAddress.get(address);
-                for (int k = 0; k < peers.size(); k++) {
-                    final StructureObject peer = objectsById.get(peers.valueAt(k));
-                    if (peer instanceof Port && ((Port) peer).domain() == providingDomain) {
-                        linkIfMatched(requirer, (Port) peer, address);
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Visits only the links at the ports looking in one domain. A removal moves the last
-     * link of the index into the hole, so walking backwards visits each one exactly once.
-     *
-     * @param requiringDomain the domain that was looking
-     * @param providingDomain the domain that was answering
-     */
-    private void unlinkAcrossRoute(final int requiringDomain, final int providingDomain) {
-        final LongSet requiring = requiringPortIdsByDomain.get(requiringDomain);
-        if (requiring == null) {
-            return;
-        }
-        for (int i = 0; i < requiring.size(); i++) {
-            final Port requirer = (Port) objectsById.get(requiring.valueAt(i));
-            final LongSet linkIds = linksAt(requirer);
-            if (linkIds == null) {
-                continue;
-            }
-            for (int k = linkIds.size() - 1; k >= 0; k--) {
-                final Link link = (Link) objectsById.get(linkIds.valueAt(k));
-                if (!link.isDerived()) {
-                    continue;
-                }
-                final Port provider = link.fromOutput() == requirer
-                        ? link.toInput() : link.fromOutput();
-                if (provider.domain() == providingDomain) {
-                    cascadeRemoveSingle(link);
-                }
             }
         }
     }
@@ -1693,7 +1480,6 @@ public final class Structure {
      * for the same key, deriving a key a source already writes there or a group's key, or
      * folding a derived key of the object itself, is an error: a key is either supplied or
      * derived, never both.
-     * Runs inside a task.
      *
      * @param objectId the object
      * @param keyId    what to write on it
@@ -2226,7 +2012,7 @@ public final class Structure {
 
     /**
      * Declares a property of every group of a grouping, there now and to come, the fold of
-     * {@code over} - {@link Over#members(String)} for its members. Runs inside a task.
+     * {@code over} - {@link Over#members(String)} for its members.
      *
      * @param groupingId the grouping
      * @param keyId      what to write on each group
@@ -2536,7 +2322,7 @@ public final class Structure {
         final boolean holding = parent.axis() == null;
         parent.holdOn(axis);
         parent.childrenMap().put(child.id(), child);
-        indexMemberAdd(child.id(), parent.id());
+        addToIndex(parentsByChild, child.id(), parent.id());
         versionCounter.incrementAndGet();
         if (holding) {
             markDirtyInAllViews(parent, PropertyKeys.AXIS);
@@ -2589,7 +2375,7 @@ public final class Structure {
         final Node parent = (Node) requireObject(parentId, ObjectKind.NODE);
         final Node child = parent.childrenMap().remove(childId);
         if (child != null) {
-            indexMemberRemove(childId, parent.id());
+            removeFromIndex(parentsByChild, childId, parent.id());
             versionCounter.incrementAndGet();
             emitLeftIfPresent(childId, parent);
             foldChildOut(parent, child);
@@ -2794,8 +2580,7 @@ public final class Structure {
     }
 
     /**
-     * Detaches {@code target} from every parent that directly contains it, in O(degree) of the
-     * target rather than O(N) over the structure.
+     * Detaches {@code target} from every parent that directly contains it.
      *
      * @param target object to detach
      */
@@ -2829,8 +2614,8 @@ public final class Structure {
         final View[] snapshot = views;
         for (int i = 0; i < snapshot.length; i++) {
             final View view = snapshot[i];
-            if (view.matchedObjectIds().contains(member.id())
-                    && view.matchedObjectIds().contains(parent.id())) {
+            if (view.deliveredIds().contains(member.id())
+                    && view.deliveredIds().contains(parent.id())) {
                 view.enqueueMembership(changeKind, member, parent.id());
             }
         }
@@ -3116,6 +2901,14 @@ public final class Structure {
         });
     }
 
+    /**
+     * Attaches a subscriber, owed a snapshot of the view and the deltas after it. One subscriber
+     * attaches once; a snapshot again is {@link #snapshotView}.
+     *
+     * @param viewId     the view
+     * @param subscriber who is told
+     * @return the way out: run from any thread, it holds at once, a call under way aside
+     */
     public CompletableFuture<Runnable> subscribe(final long viewId,
                                                  final BatchSubscriber subscriber) {
         if (subscriber == null) {
@@ -3125,19 +2918,11 @@ public final class Structure {
             @Override
             public Runnable get() {
                 final View view = requireView(viewId);
-                view.attach(subscriber);
+                final View.Subscription made = view.attach(subscriber);
                 return new Runnable() {
                     @Override
                     public void run() {
-                        try {
-                            worker.execute(new Runnable() {
-                                @Override
-                                public void run() {
-                                    view.detach(subscriber);
-                                }
-                            });
-                        } catch (final RejectedExecutionException ignored) {
-                        }
+                        view.remove(made);
                     }
                 };
             }
@@ -3145,8 +2930,9 @@ public final class Structure {
     }
 
     /**
-     * Re-states a view to one subscriber: what the view owes everyone goes first, then a
-     * complete snapshot built from current state. What a session that has fallen behind asks for.
+     * Re-states a view to one subscriber: a complete snapshot built from current state, holding
+     * whatever the view still owed, which goes to the others first. What a session that has
+     * fallen behind asks for.
      *
      * @param viewId     view to re-state
      * @param subscriber subscriber to deliver the snapshot to
@@ -3155,6 +2941,9 @@ public final class Structure {
      */
     public CompletableFuture<Void> snapshotView(final long viewId,
                                                 final BatchSubscriber subscriber) {
+        if (subscriber == null) {
+            throw new IllegalArgumentException("subscriber must not be null");
+        }
         return run(new Runnable() {
             @Override
             public void run() {
@@ -3167,7 +2956,7 @@ public final class Structure {
         objectsById.put(newObject.id(), newObject);
         indexExternalId(newObject);
         final int wanted = demandedLevel(newObject.id());
-        if (newObject.requireLevel(wanted)) {
+        if (newObject.requireLevel(wanted, demandRises)) {   // it starts at the top: it can only fall
             announceDemand(newObject, wanted);   // a source takes what it is not told for whole
         }
         versionCounter.incrementAndGet();
@@ -3180,7 +2969,7 @@ public final class Structure {
         for (int i = 0; i < snapshot.length; i++) {
             final View view = snapshot[i];
             view.selectorMatched().remove(target.id());
-            if (view.matchedObjectIds().remove(target.id())) {
+            if (view.deliveredIds().remove(target.id())) {
                 view.enqueueStructural(ChangeKind.REMOVED, target);
                 if (target instanceof Link) {
                     refreshPortsOf(view, (Link) target);
@@ -3193,8 +2982,8 @@ public final class Structure {
         final View[] snapshot = views;
         for (int i = 0; i < snapshot.length; i++) {
             final View view = snapshot[i];
-            if (view.matchedObjectIds().contains(target.id())
-                    && view.isInterestedInKey(keyId)) {
+            if (view.deliveredIds().contains(target.id())
+                    && view.delivers(keyId)) {
                 view.markDirty(target.id(), keyId);
             }
         }
@@ -3323,7 +3112,7 @@ public final class Structure {
     private void applyMembership(final View view, final StructureObject object) {
         final boolean belongs = view.selectorMatched().contains(object.id())
                 || (object instanceof Port && carriesPort(view, (Port) object));
-        final boolean delivered = view.matchedObjectIds().contains(object.id());
+        final boolean delivered = view.deliveredIds().contains(object.id());
         if (belongs == delivered) {
             return;
         }
@@ -3354,7 +3143,7 @@ public final class Structure {
         if (parentIds != null) {
             for (int i = 0; i < parentIds.size(); i++) {
                 final long parentId = parentIds.valueAt(i);
-                if (view.matchedObjectIds().contains(parentId)) {
+                if (view.deliveredIds().contains(parentId)) {
                     view.enqueueMembership(ChangeKind.CONTAINED, object, parentId);
                 }
             }
@@ -3365,7 +3154,7 @@ public final class Structure {
         final LongObjectMap<Node> children = ((Node) object).childrenMap();
         for (int i = 0; i < children.size(); i++) {
             final Node member = children.valueAt(i);
-            if (view.matchedObjectIds().contains(member.id())) {
+            if (view.deliveredIds().contains(member.id())) {
                 view.enqueueMembership(ChangeKind.CONTAINED, member, object.id());
             }
         }
@@ -3386,7 +3175,7 @@ public final class Structure {
             return false;
         }
         for (int i = 0; i < linkIds.size(); i++) {
-            if (view.matchedObjectIds().contains(linkIds.valueAt(i))) {
+            if (view.deliveredIds().contains(linkIds.valueAt(i))) {
                 return true;
             }
         }

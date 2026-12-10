@@ -49,12 +49,12 @@ class AddressTest {
         return structure.submit(() -> structure.addInput(nodeId, "in", "tcp")).join().id();
     }
 
-    private void provide(final long portId, final String address, final int domainId) {
-        structure.run(() -> structure.provide(portId, address, domainId)).join();
+    private void provide(final long portId, final String address) {
+        structure.run(() -> structure.provide(portId, address)).join();
     }
 
-    private void require(final long portId, final String address, final int domainId) {
-        structure.run(() -> structure.require(portId, address, domainId)).join();
+    private void require(final long portId, final String address) {
+        structure.run(() -> structure.require(portId, address)).join();
     }
 
     private long[] linkIds() {
@@ -79,9 +79,9 @@ class AddressTest {
     @Test
     void shouldKeepItsOwnKeysApartFromTheCallers() {
         final long consumer = input(node("process"));
-        require(consumer, "mq:orders", Domains.NO_DOMAIN);
+        require(consumer, "mq:orders");
         Props.setText(structure, consumer, "role", "cursor");
-        provide(output(node("ingest")), "mq:orders", Domains.NO_DOMAIN);
+        provide(output(node("ingest")), "mq:orders");
 
         assertEquals(1, linkIds().length);
         assertArrayEquals(new long[] {consumer},
@@ -96,15 +96,15 @@ class AddressTest {
         final long consumer = input(node("process"));
 
         if (providerFirst) {
-            provide(producer, "mq:orders.eu", Domains.NO_DOMAIN);
+            provide(producer, "mq:orders.eu");
         } else {
-            require(consumer, "mq:orders.eu", Domains.NO_DOMAIN);
+            require(consumer, "mq:orders.eu");
         }
         assertEquals(0, linkIds().length);
         if (providerFirst) {
-            require(consumer, "mq:orders.eu", Domains.NO_DOMAIN);
+            require(consumer, "mq:orders.eu");
         } else {
-            provide(producer, "mq:orders.eu", Domains.NO_DOMAIN);
+            provide(producer, "mq:orders.eu");
         }
 
         assertEquals(1, linkIds().length);
@@ -121,13 +121,13 @@ class AddressTest {
         final long medium = node("orders");
         final long into = input(medium);
         final long outOf = output(medium);
-        provide(into, "mq:orders.eu", Domains.NO_DOMAIN);
-        provide(outOf, "mq:orders.eu", Domains.NO_DOMAIN);
+        provide(into, "mq:orders.eu");
+        provide(outOf, "mq:orders.eu");
 
         final long producer = output(node("ingest"));
         final long consumer = input(node("process"));
-        require(producer, "mq:orders.eu", Domains.NO_DOMAIN);
-        require(consumer, "mq:orders.eu", Domains.NO_DOMAIN);
+        require(producer, "mq:orders.eu");
+        require(consumer, "mq:orders.eu");
 
         assertEquals(2, linkIds().length);
         assertNotEquals(NO_LINK, linkBetween(producer, into));
@@ -139,8 +139,8 @@ class AddressTest {
         final long left = output(node("ingest"));
         final long right = input(node("process"));
 
-        require(left, "mq:orders.eu", Domains.NO_DOMAIN);
-        require(right, "mq:orders.eu", Domains.NO_DOMAIN);
+        require(left, "mq:orders.eu");
+        require(right, "mq:orders.eu");
 
         assertEquals(0, linkIds().length);
     }
@@ -150,8 +150,8 @@ class AddressTest {
         final long ingest = node("ingest");
         final long producer = output(ingest);
         final long consumer = input(node("process"));
-        provide(producer, "mq:orders.eu", Domains.NO_DOMAIN);
-        require(consumer, "mq:orders.eu", Domains.NO_DOMAIN);
+        provide(producer, "mq:orders.eu");
+        require(consumer, "mq:orders.eu");
 
         structure.run(() -> structure.remove(ingest)).join();
 
@@ -162,18 +162,18 @@ class AddressTest {
     void shouldRedrawTheLinkWhenAPortIsGivenAnotherAddress() {
         final long producer = output(node("ingest"));
         final long consumer = input(node("process"));
-        provide(producer, "mq:orders.eu", Domains.NO_DOMAIN);
-        require(consumer, "mq:orders.eu", Domains.NO_DOMAIN);
+        provide(producer, "mq:orders.eu");
+        require(consumer, "mq:orders.eu");
 
-        require(consumer, "mq:totals.eu", Domains.NO_DOMAIN);
+        require(consumer, "mq:totals.eu");
         assertEquals(0, linkIds().length);
 
-        provide(producer, "mq:totals.eu", Domains.NO_DOMAIN);
+        provide(producer, "mq:totals.eu");
         assertNotEquals(NO_LINK, linkBetween(producer, consumer));
     }
 
-    private void require(final long portId, final List<String> addresses, final int domainId) {
-        structure.run(() -> structure.require(portId, addresses, domainId)).join();
+    private void require(final long portId, final List<String> addresses) {
+        structure.run(() -> structure.require(portId, addresses)).join();
     }
 
     private long linkNamed(final String address) {
@@ -190,11 +190,11 @@ class AddressTest {
         final long store = node("broker");
         final long orders = structure.submit(() -> structure.addOutput(store, "orders", "mq")).join().id();
         final long payments = structure.submit(() -> structure.addOutput(store, "payments", "mq")).join().id();
-        provide(orders, "mq:orders", Domains.NO_DOMAIN);
-        provide(payments, "mq:payments", Domains.NO_DOMAIN);
+        provide(orders, "mq:orders");
+        provide(payments, "mq:payments");
         final long gateway = input(node("gateway"));
 
-        require(gateway, List.of("mq:orders", "mq:payments", "mq:refunds"), Domains.NO_DOMAIN);
+        require(gateway, List.of("mq:orders", "mq:payments", "mq:refunds"));
 
         assertEquals(2, linkIds().length);
         assertEquals(linkBetween(orders, gateway), linkNamed("mq:orders"));
@@ -202,7 +202,7 @@ class AddressTest {
         assertEquals(1, structure.matchedObjectIds("input[$address=\"mq:payments\"][$links=2]").join().length);
 
         final long refunds = structure.submit(() -> structure.addOutput(store, "refunds", "mq")).join().id();
-        provide(refunds, "mq:refunds", Domains.NO_DOMAIN);
+        provide(refunds, "mq:refunds");
         assertNotEquals(NO_LINK, linkBetween(refunds, gateway));
     }
 
@@ -214,8 +214,8 @@ class AddressTest {
     void shouldSelectAPortByAnyOfItsAddresses() {
         final long both = input(node("gateway"));
         final long one = input(node("reader"));
-        require(both, List.of("mq:orders", "mq:payments"), Domains.NO_DOMAIN);
-        require(one, "mq:payments", Domains.NO_DOMAIN);
+        require(both, List.of("mq:orders", "mq:payments"));
+        require(one, "mq:payments");
 
         assertArrayEquals(new long[] {both}, structure.matchedObjectIds("input[$address=\"mq:orders\"]").join());
         assertEquals(2, structure.matchedObjectIds("input[$address=\"mq:payments\"]").join().length);
@@ -235,18 +235,18 @@ class AddressTest {
         final String[] streams = {"mq:a", "mq:b", "mq:c"};
         for (int i = 0; i < streams.length; i++) {
             outputs[i] = output(node("writer-" + i));
-            provide(outputs[i], streams[i], Domains.NO_DOMAIN);
+            provide(outputs[i], streams[i]);
         }
-        require(gateway, List.of("mq:a", "mq:b"), Domains.NO_DOMAIN);
+        require(gateway, List.of("mq:a", "mq:b"));
         final long kept = linkNamed("mq:b");
 
-        require(gateway, List.of("mq:c", "mq:b", "mq:b"), Domains.NO_DOMAIN);
+        require(gateway, List.of("mq:c", "mq:b", "mq:b"));
 
         assertEquals(NO_LINK, linkNamed("mq:a"));
         assertEquals(kept, linkNamed("mq:b"));
         assertNotEquals(NO_LINK, linkBetween(outputs[2], gateway));
 
-        require(gateway, List.of(), Domains.NO_DOMAIN);
+        require(gateway, List.of());
         assertEquals(0, linkIds().length);
         assertEquals(0, structure.matchedObjectIds("input[$role=require]").join().length);
     }
@@ -257,41 +257,22 @@ class AddressTest {
     @Test
     void shouldFeedSeveralInputsFromOneOutputThatProvidesTheirAddresses() {
         final long store = output(node("broker"));
-        structure.run(() -> structure.provide(store, List.of("mq:a", "mq:b"), Domains.NO_DOMAIN)).join();
+        structure.run(() -> structure.provide(store, List.of("mq:a", "mq:b"))).join();
         final long readsA = input(node("reader-a"));
         final long readsB = input(node("reader-b"));
-        require(readsA, "mq:a", Domains.NO_DOMAIN);
-        require(readsB, "mq:b", Domains.NO_DOMAIN);
+        require(readsA, "mq:a");
+        require(readsB, "mq:b");
 
         assertNotEquals(NO_LINK, linkBetween(store, readsA));
         assertNotEquals(NO_LINK, linkBetween(store, readsB));
     }
 
     @Test
-    void shouldRouteEachAddressOfAPortThatRequiresSeveral() {
-        final int blue = structure.domains().idOf("blue");
-        final int green = structure.domains().idOf("green");
-        final long a = output(node("a-blue"));
-        final long b = output(node("b-blue"));
-        provide(a, "mq:a", blue);
-        provide(b, "mq:b", blue);
-        final long greenIn = input(node("reader-green"));
-        require(greenIn, List.of("mq:a", "mq:b"), green);
-        assertEquals(0, linkIds().length);
-
-        structure.run(() -> structure.allowRoute(green, blue)).join();
-        assertEquals(2, linkIds().length);
-
-        structure.run(() -> structure.denyRoute(green, blue)).join();
-        assertEquals(0, linkIds().length);
-    }
-
-    @Test
     void shouldRefuseToRemoveOrRewireALinkItDrewItself() {
         final long producer = output(node("ingest"));
         final long consumer = input(node("process"));
-        provide(producer, "mq:orders.eu", Domains.NO_DOMAIN);
-        require(consumer, "mq:orders.eu", Domains.NO_DOMAIN);
+        provide(producer, "mq:orders.eu");
+        require(consumer, "mq:orders.eu");
         final long drawn = linkBetween(producer, consumer);
         final long elsewhere = input(node("cross"));
 
@@ -319,8 +300,8 @@ class AddressTest {
 
         final long producer = output(node("ingest"));
         final long consumer = input(node("process"));
-        provide(producer, "mq:orders.eu", Domains.NO_DOMAIN);
-        require(consumer, "mq:orders.eu", Domains.NO_DOMAIN);
+        provide(producer, "mq:orders.eu");
+        require(consumer, "mq:orders.eu");
         structure.flushAll().join();
         final long drawn = linkBetween(producer, consumer);
 
@@ -349,21 +330,19 @@ class AddressTest {
      */
     @Test
     void shouldSayWhoIsWaitingForAnAddressNobodyProvides() {
-        final int blue = structure.domains().idOf("blue");
         final long consumer = input(node("process"));
-        require(consumer, "mq:orders.eu", blue);
+        require(consumer, "mq:orders.eu");
         final String waiting = "input[$role=require] & *[$links=0]";
 
         final Map<String, Object> properties = structure.snapshotObject(consumer).join();
         assertEquals("mq:orders.eu", properties.get("$address"));
         assertEquals("require", properties.get("$role"));
-        assertEquals("blue", properties.get("$domain"));
         assertEquals(0L, properties.get("$links"));
         assertEquals(1, structure.matchedObjectIds(waiting).join().length);
         assertEquals(1, structure.matchedObjectIds("input[$address=\"mq:orders.eu\"]").join().length);
 
         final long producer = output(node("ingest"));
-        provide(producer, "mq:orders.eu", blue);
+        provide(producer, "mq:orders.eu");
         assertEquals(1L, structure.snapshotObject(consumer).join().get("$links"));
         assertEquals(0, structure.matchedObjectIds(waiting).join().length);
 
@@ -372,61 +351,18 @@ class AddressTest {
     }
 
     /**
-     * Blue and green run the same pipeline and publish under the same names, so the address
-     * alone cannot say which copy of the world is meant: they meet only by a route.
-     */
-    @Test
-    void shouldKeepTheCopiesOfOneWorldApartUnlessRouted() {
-        final int blue = structure.domains().idOf("blue");
-        final int green = structure.domains().idOf("green");
-        final long blueOut = output(node("process-blue"));
-        final long greenIn = input(node("cross-green"));
-        provide(blueOut, "mq:totals.eu", blue);
-        require(greenIn, "mq:totals.eu", green);
-        assertEquals(0, linkIds().length);
-
-        structure.run(() -> structure.allowRoute(green, blue)).join();
-        assertNotEquals(NO_LINK, linkBetween(blueOut, greenIn));
-
-        structure.run(() -> structure.denyRoute(green, blue)).join();
-        assertEquals(0, linkIds().length);
-    }
-
-    /**
-     * What belongs to no copy is reached from every one without a route, so a route to it
-     * neither adds a link nor takes one away.
-     */
-    @Test
-    void shouldNotRouteToWhatBelongsToNoCopy() {
-        final int green = structure.domains().idOf("green");
-        final long orders = output(node("orders"));
-        final long greenIn = input(node("process-green"));
-        provide(orders, "mq:orders.eu", Domains.NO_DOMAIN);
-        require(greenIn, "mq:orders.eu", green);
-
-        structure.run(() -> structure.allowRoute(green, Domains.NO_DOMAIN)).join();
-        assertEquals(1, linkIds().length);
-
-        structure.run(() -> structure.denyRoute(green, Domains.NO_DOMAIN)).join();
-        assertEquals(1, linkIds().length);
-    }
-
-    /**
-     * The acceptance of the phase: one input broker belongs to no colour, so both releases
-     * read from it, while each writes to the copy of the output that carries its own.
+     * One input broker belongs to no colour, so both releases read from it, while each writes
+     * to the copy of the output that carries its own colour in the address.
      */
     @Test
     void shouldHandOneSharedInputToBothColoursAndKeepTheirOutputsApart() {
-        final int blue = structure.domains().idOf("blue");
-        final int green = structure.domains().idOf("green");
-
         final long orders = output(node("orders"));
-        provide(orders, "mq:orders.eu", Domains.NO_DOMAIN);
+        provide(orders, "mq:orders.eu");
 
         final long aggrBlue = input(node("aggr-blue"));
         final long aggrGreen = input(node("aggr-green"));
-        provide(aggrBlue, "mq:totals.eu", blue);
-        provide(aggrGreen, "mq:totals.eu", green);
+        provide(aggrBlue, "blue:mq:totals.eu");
+        provide(aggrGreen, "green:mq:totals.eu");
 
         final long blueNode = node("process-blue");
         final long greenNode = node("process-green");
@@ -434,10 +370,10 @@ class AddressTest {
         final long blueOut = output(blueNode);
         final long greenIn = input(greenNode);
         final long greenOut = output(greenNode);
-        require(blueIn, "mq:orders.eu", blue);
-        require(greenIn, "mq:orders.eu", green);
-        require(blueOut, "mq:totals.eu", blue);
-        require(greenOut, "mq:totals.eu", green);
+        require(blueIn, "mq:orders.eu");
+        require(greenIn, "mq:orders.eu");
+        require(blueOut, "blue:mq:totals.eu");
+        require(greenOut, "green:mq:totals.eu");
 
         assertEquals(4, linkIds().length);
         assertNotEquals(NO_LINK, linkBetween(orders, blueIn));

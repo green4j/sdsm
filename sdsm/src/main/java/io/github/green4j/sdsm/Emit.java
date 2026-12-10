@@ -57,13 +57,6 @@ public final class Emit {
     }
 
     /**
-     * @return the dictionary domain names are interned in
-     */
-    public Domains domains() {
-        return structure.domains();
-    }
-
-    /**
      * @param externalId the id the node is known by in the world that owns it
      * @param name       name to give it if it is not there yet
      * @param type       type to give it if it is not there yet
@@ -138,24 +131,16 @@ public final class Emit {
         structure.provide(portId, address);
     }
 
-    public void provide(final long portId, final CharSequence address, final int domainId) {
-        structure.provide(portId, address, domainId);
-    }
-
     public void require(final long portId, final CharSequence address) {
         structure.require(portId, address);
     }
 
-    public void require(final long portId, final CharSequence address, final int domainId) {
-        structure.require(portId, address, domainId);
+    public void provide(final long portId, final Collection<? extends CharSequence> addresses) {
+        structure.provide(portId, addresses);
     }
 
-    public void provide(final long portId, final Collection<? extends CharSequence> addresses, final int domainId) {
-        structure.provide(portId, addresses, domainId);
-    }
-
-    public void require(final long portId, final Collection<? extends CharSequence> addresses, final int domainId) {
-        structure.require(portId, addresses, domainId);
+    public void require(final long portId, final Collection<? extends CharSequence> addresses) {
+        structure.require(portId, addresses);
     }
 
     public void clearAddress(final long portId) {

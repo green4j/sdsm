@@ -33,13 +33,12 @@ public final class PropertyKeys {
     public static final int FROM = 7;
     public static final int TO = 8;
     public static final int ROLE = 9;
-    public static final int DOMAIN = 10;
-    public static final int LINKS = 11;
+    public static final int LINKS = 10;
 
-    static final int INTRINSIC_COUNT = 12;
+    static final int INTRINSIC_COUNT = 11;
 
     private static final String[] INTRINSIC_NAMES = {"$id", "$name", "$type", "$externalId",
-        "$axis", "$address", "$node", "$from", "$to", "$role", "$domain", "$links"};
+        "$axis", "$address", "$node", "$from", "$to", "$role", "$links"};
 
     static final PropertyKeys OF_PROCESS = new PropertyKeys();
 

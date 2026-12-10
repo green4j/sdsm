@@ -1,6 +1,7 @@
 package io.github.green4j.sdsm;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -115,27 +116,9 @@ public final class StructureRuntime implements AutoCloseable {
             structure.close();
         }
 
-        for (final ExecutorService worker : workers) {
-            worker.shutdown();
-        }
-        scheduler.shutdown();
-
-        try {
-            for (final ExecutorService worker : workers) {
-                if (!worker.awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                    worker.shutdownNow();
-                }
-            }
-            if (!scheduler.awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                scheduler.shutdownNow();
-            }
-        } catch (final InterruptedException interrupted) {
-            for (final ExecutorService worker : workers) {
-                worker.shutdownNow();
-            }
-            scheduler.shutdownNow();
-            Thread.currentThread().interrupt();
-        }
+        final ExecutorService[] threads = Arrays.copyOf(workers, workers.length + 1);
+        threads[workers.length] = scheduler;
+        stop(threads);
 
         // a task admitted after its structure cleared its futures, and never run
         final RejectedExecutionException cause =
@@ -146,18 +129,32 @@ public final class StructureRuntime implements AutoCloseable {
     }
 
     /**
+     * Lets the threads finish what they hold, for a while, and then stops them.
+     *
+     * @param threads the threads
+     */
+    static void stop(final ExecutorService[] threads) {
+        for (int i = 0; i < threads.length; i++) {
+            threads[i].shutdown();
+        }
+        try {
+            for (int i = 0; i < threads.length; i++) {
+                if (!threads[i].awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                    threads[i].shutdownNow();
+                }
+            }
+        } catch (final InterruptedException interrupted) {
+            for (int i = 0; i < threads.length; i++) {
+                threads[i].shutdownNow();
+            }
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
      * @return whether it has been closed
      */
     public boolean isClosed() {
         return closed;
-    }
-
-    /**
-     * @return how many structures are not closed yet
-     */
-    int registeredStructureCount() {
-        synchronized (createdStructures) {
-            return createdStructures.size();
-        }
     }
 }

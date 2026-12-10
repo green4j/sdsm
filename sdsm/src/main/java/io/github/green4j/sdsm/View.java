@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -45,28 +45,31 @@ public final class View extends Watcher {
 
     private final long id;
     private final String name;
-    private final Structure ownerStructureRef;
+    private final Structure structure;
 
     private String selectorText;
     private Selector.Expression selectorExpression;
-    private Set<String> propertyKeysOfInterest;
-    private int[] keyIdsOfInterest;
+    private int[] keyIds;
     private DeliveryPolicy deliveryPolicy;
 
     private final LongSet selectorMatched = new LongSet();
-    private final LongSet matchedObjectIds = new LongSet();
+    private final LongSet deliveredIds = new LongSet();
     private final DirtyProperties dirtyProperties = new DirtyProperties();
     private StructureBatch pending;
     private boolean snapshotOwedToAll;
-    private final List<BatchSubscriber> snapshotsOwed = new ArrayList<>(2);
+    private final List<Subscription> snapshotsOwed = new ArrayList<>(2);
 
     private volatile Subscription[] subscriptions = NO_SUBSCRIBERS;
     private volatile boolean terminated;
+    private Throwable leavingReason;            // published by leaving
+    private volatile Subscription[] leaving;
 
     private long batchSequenceCounter;
+    private long batchesBuilt;
     private long lastDrainNanos;
     private final AtomicReference<DrainState> drainState = new AtomicReference<>(DrainState.IDLE);
     private boolean draining;
+    private boolean refused;                    // the ring holds what the executor would not take
     private boolean redrain;
     private boolean redrainPromptly;
     private ScheduledFuture<?> scheduledDrain;
@@ -91,20 +94,20 @@ public final class View extends Watcher {
     View(final long id,
             final String name,
             final String selectorText,
-            final Set<String> propertyKeysOfInterest,
+            final Set<String> propertyKeys,
             final DeliveryPolicy deliveryPolicy,
-            final Structure ownerStructureRef) {
+            final Structure structure) {
         this.id = id;
         this.name = name;
-        this.ownerStructureRef = ownerStructureRef;
+        this.structure = structure;
         this.selectorText = selectorText;
-        this.selectorExpression = Selector.parse(selectorText, ownerStructureRef.propertyKeys(),
-                ownerStructureRef::parentOn);
+        this.selectorExpression = Selector.parse(selectorText, structure.propertyKeys(),
+                structure::parentOn);
         this.deliveryPolicy = deliveryPolicy;
         this.lastDrainNanos = System.nanoTime();
-        this.timerFired = ownerStructureRef.asOwnTask(this::onTimer);
-        this.roomMade = ownerStructureRef.asOwnTask(this::onRoom);
-        replacePropertyKeys(propertyKeysOfInterest);
+        this.timerFired = structure.asOwnTask(this::onTimer);
+        this.roomMade = structure.asOwnTask(this::onRoom);
+        replacePropertyKeys(propertyKeys);
     }
 
     public long id() {
@@ -133,10 +136,6 @@ public final class View extends Watcher {
         return reachOf(selectorExpression);
     }
 
-    Set<String> propertyKeysOfInterest() {
-        return propertyKeysOfInterest;
-    }
-
     /**
      * @return ids the selector matches
      */
@@ -148,8 +147,8 @@ public final class View extends Watcher {
      * @return ids delivered to subscribers: what the selector matched, and the ports of the
      *         links among them
      */
-    LongSet matchedObjectIds() {
-        return matchedObjectIds;
+    LongSet deliveredIds() {
+        return deliveredIds;
     }
 
     /**
@@ -157,22 +156,22 @@ public final class View extends Watcher {
      * its to see.
      *
      * @param subscriber the subscriber
+     * @return the subscription, which a leave takes away: not the subscriber, as the same one
+     *         may be back by then
      */
-    void attach(final BatchSubscriber subscriber) {
-        addSubscriber(subscriber);
-        restateTo(subscriber);
-    }
-
-    void detach(final BatchSubscriber subscriber) {
-        removeSubscriber(subscriber);
-        snapshotsOwed.remove(subscriber);
+    Subscription attach(final BatchSubscriber subscriber) {
+        final Subscription made = addSubscriber(subscriber);
+        snapshotsOwed.add(made);
+        return made;
     }
 
     /**
      * @param subscriber whom to send a snapshot built when it goes, ahead of any delta after it
      */
     void restateTo(final BatchSubscriber subscriber) {
-        snapshotsOwed.add(subscriber);
+        final Subscription[] current = subscriptions;
+        final int at = indexOf(current, subscriber);
+        snapshotsOwed.add(at >= 0 ? current[at] : new Subscription(subscriber, false));
     }
 
     /**
@@ -183,27 +182,40 @@ public final class View extends Watcher {
         snapshotOwedToAll = true;
     }
 
-    private synchronized void addSubscriber(final BatchSubscriber subscriber) {
+    private synchronized Subscription addSubscriber(final BatchSubscriber subscriber) {
         if (indexOf(subscriptions, subscriber) >= 0) {
-            return;
+            throw new IllegalStateException(
+                    "Subscribed already; a snapshot again is snapshotView(...)");
         }
         final Subscription[] current = subscriptions;
         final Subscription[] grown = new Subscription[current.length + 1];
         System.arraycopy(current, 0, grown, 0, current.length);
-        grown[current.length] = new Subscription(subscriber);
+        final Subscription made = new Subscription(subscriber, true);
+        grown[current.length] = made;
         subscriptions = grown;
+        return made;
     }
 
-    synchronized void removeSubscriber(final BatchSubscriber subscriber) {
+    /**
+     * The one place a subscription leaves, so none is gone and still found among the rest.
+     *
+     * @param subscription the subscription
+     * @return whether it was still here: not gone, nor told the view has
+     */
+    synchronized boolean remove(final Subscription subscription) {
+        if (!subscription.gone.compareAndSet(false, true)) {
+            return false;
+        }
         final Subscription[] current = subscriptions;
-        final int at = indexOf(current, subscriber);
-        if (at < 0) {
-            return;
+        int at = current.length - 1;
+        while (current[at] != subscription) {
+            at--;
         }
         final Subscription[] shrunk = new Subscription[current.length - 1];
         System.arraycopy(current, 0, shrunk, 0, at);
         System.arraycopy(current, at + 1, shrunk, at, current.length - at - 1);
         subscriptions = shrunk;
+        return true;
     }
 
     private static int indexOf(final Subscription[] list, final BatchSubscriber subscriber) {
@@ -220,25 +232,23 @@ public final class View extends Watcher {
      */
     void replaceSelector(final String newSelectorText) {
         this.selectorExpression =
-                Selector.parse(newSelectorText, ownerStructureRef.propertyKeys(),
-                        ownerStructureRef::parentOn);
+                Selector.parse(newSelectorText, structure.propertyKeys(),
+                        structure::parentOn);
         this.selectorText = newSelectorText;
     }
 
     void replacePropertyKeys(final Set<String> newKeys) {
         if (newKeys == null || newKeys.isEmpty()) {
-            propertyKeysOfInterest = null;
-            keyIdsOfInterest = null;
+            keyIds = null;
             return;
         }
         final Set<String> keys = new LinkedHashSet<>(newKeys);
-        final int[] keyIds = new int[keys.size()];
+        final int[] ids = new int[keys.size()];
         int at = 0;
         for (final String key : keys) {
-            keyIds[at++] = ownerStructureRef.propertyKeys().idOf(key);
+            ids[at++] = structure.propertyKeys().idOf(key);
         }
-        propertyKeysOfInterest = keys;
-        keyIdsOfInterest = keyIds;
+        keyIds = ids;
     }
 
     void replaceDeliveryPolicy(final DeliveryPolicy newPolicy) {
@@ -254,12 +264,12 @@ public final class View extends Watcher {
      * @param keyId the property
      * @return whether this view delivers it
      */
-    boolean isInterestedInKey(final int keyId) {
-        if (keyIdsOfInterest == null || PropertyKeys.isReserved(keyId)) {
+    boolean delivers(final int keyId) {
+        if (keyIds == null || PropertyKeys.isReserved(keyId)) {
             return true;
         }
-        for (int i = 0; i < keyIdsOfInterest.length; i++) {
-            if (keyIdsOfInterest[i] == keyId) {
+        for (int i = 0; i < keyIds.length; i++) {
+            if (keyIds[i] == keyId) {
                 return true;
             }
         }
@@ -296,32 +306,43 @@ public final class View extends Watcher {
         final int count = object.propertyCount();
         for (int i = 0; i < count; i++) {
             final int keyId = object.propertyKeyIdAt(i);
-            if (isInterestedInKey(keyId) && object.valueTypeOf(keyId) != ValueType.ABSENT) {
+            if (delivers(keyId) && object.valueTypeOf(keyId) != ValueType.ABSENT) {
                 dirtyProperties.mark(object.id(), keyId);
             }
         }
     }
 
     /**
-     * Terminates all subscribers, notifying each of the reason, and drops everything this view
-     * was holding for them. Called when the view leaves the structure.
+     * The view has left the structure: each subscriber is told why, on the thread its batches came
+     * on, and what it was still owed is not sent. The subscribers stay where a leave finds them,
+     * so one that leaves before it is told is not; and no lock is held while anyone is called.
      *
-     * @param reason termination reason passed to subscribers
+     * @param reason what the subscribers are told
      */
-    synchronized void terminateSubscribers(final Throwable reason) {
+    void terminateSubscribers(final Throwable reason) {
         terminated = true;
         stopTimer();
         clearPending();
         snapshotOwedToAll = false;
         snapshotsOwed.clear();
         clearMembership();
-        final Subscription[] terminated = subscriptions;
-        subscriptions = NO_SUBSCRIBERS;
-        for (int i = 0; i < terminated.length; i++) {
-            try {
-                terminated[i].subscriber.onError(reason);
-            } catch (final Throwable ignored) {
-                // Best-effort notification
+        final Subscription[] left = subscriptions;
+        if (structure.deliveryExecutor() == null) {
+            tell(left, reason);
+            return;
+        }
+        leavingReason = reason;
+        leaving = left;
+        if (!scheduleDelivery()) {
+            leaving = null;
+            tell(left, reason);
+        }
+    }
+
+    private static void tell(final Subscription[] left, final Throwable reason) {
+        for (int i = 0; i < left.length; i++) {
+            if (left[i].gone.compareAndSet(false, true)) {
+                reportFailure(left[i].subscriber, reason);
             }
         }
     }
@@ -336,10 +357,10 @@ public final class View extends Watcher {
         final ChangeBuffer buffer = batch.buffer();
         for (int i = 0; i < dirtyProperties.size(); i++) {
             final long objectId = dirtyProperties.objectIdAt(i);
-            if (!matchedObjectIds.contains(objectId)) {
+            if (!deliveredIds.contains(objectId)) {
                 continue;
             }
-            final StructureObject object = ownerStructureRef.lookupOrNull(objectId);
+            final StructureObject object = structure.lookupOrNull(objectId);
             if (object != null) {
                 appendValue(buffer, object, dirtyProperties.keyIdAt(i));
             }
@@ -350,7 +371,7 @@ public final class View extends Watcher {
             return null;
         }
         batchSequenceCounter++;
-        batch.stamp(batchSequenceCounter, ownerStructureRef.version(), System.nanoTime(), false);
+        batch.stamp(++batchesBuilt, batchSequenceCounter, structure.version(), System.nanoTime(), false);
         return batch;
     }
 
@@ -359,43 +380,66 @@ public final class View extends Watcher {
      * membership, and the ports of a link - is only readable by a receiver that has both,
      * and the order the ids happen to sit in is nobody's contract.
      *
-     * @param target the only subscriber to send it to, or null for every subscriber
-     * @return a complete statement of what the view holds now, built from current state
+     * @return a complete statement of what the view holds now, built from current state, once
+     *         for everyone owed it; null if nobody still is
      */
-    private StructureBatch snapshotFor(final BatchSubscriber target) {
+    private StructureBatch snapshot() {
+        final boolean toAll = snapshotOwedToAll;
+        snapshotOwedToAll = false;
+        if (!toAll && !anyOwed()) {
+            snapshotsOwed.clear();
+            return null;
+        }
         final StructureBatch batch = acquireBatch();
         final ChangeBuffer buffer = batch.buffer();
-        for (int i = 0; i < matchedObjectIds.size(); i++) {
+        for (int i = 0; i < deliveredIds.size(); i++) {
             final StructureObject object =
-                    ownerStructureRef.lookupOrNull(matchedObjectIds.valueAt(i));
+                    structure.lookupOrNull(deliveredIds.valueAt(i));
             if (object != null) {
                 buffer.appendStructural(ChangeKind.ADDED, object.id(), object.kind());
             }
         }
-        for (int i = 0; i < matchedObjectIds.size(); i++) {
+        for (int i = 0; i < deliveredIds.size(); i++) {
             final StructureObject object =
-                    ownerStructureRef.lookupOrNull(matchedObjectIds.valueAt(i));
+                    structure.lookupOrNull(deliveredIds.valueAt(i));
             if (object == null) {
                 continue;
             }
             final int count = object.propertyCount();
             for (int k = 0; k < count; k++) {
                 final int keyId = object.propertyKeyIdAt(k);
-                if (isInterestedInKey(keyId) && object.valueTypeOf(keyId) != ValueType.ABSENT) {
+                if (delivers(keyId) && object.valueTypeOf(keyId) != ValueType.ABSENT) {
                     appendValue(buffer, object, keyId);
                 }
             }
             appendMemberships(buffer, object);
         }
-        batch.stamp(batchSequenceCounter, ownerStructureRef.version(), System.nanoTime(), true);
-        batch.targetOnly(target, target != null && indexOf(subscriptions, target) >= 0);
+        batch.stamp(++batchesBuilt, batchSequenceCounter, structure.version(), System.nanoTime(), true);
+        batch.targetsOnly(!toAll);
         final Subscription[] current = subscriptions;
-        for (int i = 0; i < current.length; i++) {
-            if (target == null || current[i].subscriber == target) {
-                current[i].since = batchSequenceCounter;
+        if (toAll) {
+            for (int i = 0; i < current.length; i++) {
+                current[i].since = batchesBuilt;
             }
         }
+        for (int i = 0; i < snapshotsOwed.size(); i++) {
+            final Subscription owed = snapshotsOwed.get(i);
+            if (!owed.gone.get() && !(toAll && indexOf(current, owed.subscriber) >= 0)) {  // to all is theirs
+                owed.since = batchesBuilt;
+                batch.target(owed);
+            }
+        }
+        snapshotsOwed.clear();
         return batch;
+    }
+
+    private boolean anyOwed() {
+        for (int i = 0; i < snapshotsOwed.size(); i++) {
+            if (!snapshotsOwed.get(i).gone.get()) {     // let go before its snapshot was built
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -406,13 +450,13 @@ public final class View extends Watcher {
      * @param object the member
      */
     private void appendMemberships(final ChangeBuffer buffer, final StructureObject object) {
-        final LongSet parentIds = ownerStructureRef.parentsOf(object.id());
+        final LongSet parentIds = structure.parentsOf(object.id());
         if (parentIds == null) {
             return;
         }
         for (int i = 0; i < parentIds.size(); i++) {
             final long parentId = parentIds.valueAt(i);
-            if (matchedObjectIds.contains(parentId)) {
+            if (deliveredIds.contains(parentId)) {
                 buffer.appendMembership(
                         ChangeKind.CONTAINED, object.id(), object.kind(), parentId);
             }
@@ -423,7 +467,7 @@ public final class View extends Watcher {
                              final StructureObject object,
                              final int keyId) {
         final ValueType valueType = object.valueTypeOf(keyId);
-        final String keyName = ownerStructureRef.propertyKeys().nameOf(keyId);
+        final String keyName = structure.propertyKeys().nameOf(keyId);
         switch (valueType) {
             case LONG:
                 buffer.appendProperty(object.id(), object.kind(), keyId, keyName,
@@ -456,17 +500,18 @@ public final class View extends Watcher {
     }
 
     /**
-     * @return whether it owes anything: deltas, or a snapshot to someone
+     * @return whether it owes anything: deltas, a snapshot to someone, or what the executor
+     *         refused
      */
     boolean owes() {
-        return snapshotOwedToAll || !snapshotsOwed.isEmpty() || hasPending();
+        return snapshotOwedToAll || !snapshotsOwed.isEmpty() || hasPending() || refused;
     }
 
     /**
      * Hands over what the view owes, as far as the delivery ring has room: the deltas once the
      * delivery interval has passed, or at once when asked to be prompt or when a snapshot is owed
-     * behind them; then the snapshots owed. What does not fit waits in place, still coalescing,
-     * until the delivery thread has made room. Runs on the structure's thread.
+     * behind them; then one snapshot for everyone owed one. What does not fit waits in place,
+     * still coalescing, until the delivery thread has made room. Runs on the structure's thread.
      *
      * <p>
      * A subscriber called here that changes the structure asks for a drain before the batch it
@@ -495,9 +540,28 @@ public final class View extends Watcher {
         }
     }
 
+    /**
+     * What one pass owes, built before anyone is called: delivered on the structure's thread, a
+     * subscriber changing the structure from inside its call would otherwise put into a snapshot
+     * behind a delta what the next delta says again.
+     */
+    private final List<StructureBatch> built = new ArrayList<>(2);
+
     private void drainOnce(final boolean promptly) {
+        build(promptly);
+        for (int i = 0; i < built.size(); i++) {
+            deliverNow(built.get(i));
+            recycle(built.get(i));
+        }
+        built.clear();
+    }
+
+    private void build(final boolean promptly) {
+        if (refused || drainState.get() == DrainState.BLOCKED) {
+            refused = !scheduleDelivery();  // the delivery thread makes room only once it runs
+        }
         if (drainState.get() == DrainState.BLOCKED) {
-            return;                     // the delivery thread hands the view back when there is room
+            return;
         }
         if (snapshotOwedToAll) {
             clearPending();
@@ -518,18 +582,14 @@ public final class View extends Watcher {
                 enqueue(deltas);
             }
         }
-        if (snapshotOwedToAll) {
+        if (snapshotOwedToAll || !snapshotsOwed.isEmpty()) {
             if (!roomOrBlock()) {
                 return;
             }
-            snapshotOwedToAll = false;
-            enqueue(snapshotFor(null));
-        }
-        while (!snapshotsOwed.isEmpty()) {
-            if (!roomOrBlock()) {
-                return;
+            final StructureBatch snapshot = snapshot();
+            if (snapshot != null) {
+                enqueue(snapshot);
             }
-            enqueue(snapshotFor(snapshotsOwed.remove(0)));
         }
     }
 
@@ -548,13 +608,18 @@ public final class View extends Watcher {
     }
 
     private boolean hasRoom() {
-        return ownerStructureRef.deliveryExecutor() == null
+        return structure.deliveryExecutor() == null
                 || outWrite.get() - outRead.get() < RING_CAPACITY;
     }
 
     private void startTimer(final long delayNanos) {
+        try {
+            scheduledDrain = structure.after(timerFired, delayNanos);
+        } catch (final RejectedExecutionException closing) {
+            return; // the view is about to be told it is gone
+        }
+        // the timer lands behind this task, so it cannot find the state unset
         drainState.set(DrainState.SCHEDULED);
-        scheduledDrain = ownerStructureRef.after(timerFired, delayNanos);
     }
 
     private void stopTimer() {
@@ -582,17 +647,32 @@ public final class View extends Watcher {
      */
     private void enqueue(final StructureBatch batch) {
         lastDrainNanos = System.nanoTime();
-        final Executor executor = ownerStructureRef.deliveryExecutor();
-        if (executor == null) {
-            deliverNow(batch);
-            recycle(batch);
+        if (structure.deliveryExecutor() == null) {
+            built.add(batch);
             return;
         }
         final long writeAt = outWrite.get();
         outRing[(int) (writeAt & RING_MASK)] = batch;
         outWrite.lazySet(writeAt + 1);
-        if (deliveryScheduled.compareAndSet(false, true)) {
-            executor.execute(deliveryTask);
+        refused = !scheduleDelivery();
+    }
+
+    /**
+     * What an executor refuses stays in the ring for the next drain to offer again.
+     *
+     * @return false if the executor refused; true if it took the delivery task, or it was
+     *         under way already
+     */
+    private boolean scheduleDelivery() {
+        if (!deliveryScheduled.compareAndSet(false, true)) {
+            return true;
+        }
+        try {
+            structure.deliveryExecutor().execute(deliveryTask);
+            return true;
+        } catch (final RejectedExecutionException rejected) {
+            deliveryScheduled.set(false);
+            return false;
         }
     }
 
@@ -610,10 +690,15 @@ public final class View extends Watcher {
             }
             if (drainState.get() == DrainState.BLOCKED
                     && drainState.compareAndSet(DrainState.BLOCKED, DrainState.IDLE)) {
-                ownerStructureRef.execute(roomMade);
+                structure.execute(roomMade);
+            }
+            final Subscription[] left = leaving;
+            if (left != null) {
+                leaving = null;
+                tell(left, leavingReason);
             }
             deliveryScheduled.set(false);
-            if (outRead.get() >= outWrite.get()) {
+            if (outRead.get() >= outWrite.get() && leaving == null) {
                 return;
             }
             if (!deliveryScheduled.compareAndSet(false, true)) {
@@ -623,8 +708,8 @@ public final class View extends Watcher {
     }
 
     /**
-     * Delivers nothing once the view has gone, and a snapshot for one subscriber only while it is
-     * still one: either may have happened while the batch was on its way.
+     * Delivers nothing once the view has gone, and a snapshot to a subscription it names only
+     * while that has not gone: either may have happened while the batch was on its way.
      *
      * @param batch what to deliver
      */
@@ -632,40 +717,41 @@ public final class View extends Watcher {
         if (terminated) {
             return;
         }
-        final BatchSubscriber only = batch.target();
-        if (only != null) {
-            if (batch.targetSubscribed() && indexOf(subscriptions, only) < 0) {
-                return;
-            }
-            try {
-                only.onBatch(batch);
-            } catch (final Throwable failure) {
-                reportFailure(only, failure);
-            }
-            return;
-        }
-        final long sequence = batch.batchSequenceNumber();
-        final boolean snapshot = batch.isInitialSnapshot();
-        final Subscription[] current = subscriptions;
-        for (int i = 0; i < current.length; i++) {
-            final Subscription subscription = current[i];
-            final long since = subscription.since;
-            if (since > sequence || since == sequence && !snapshot) {
-                continue;               // before its last snapshot, or before its first
-            }
-            try {
-                subscription.subscriber.onBatch(batch);
-                subscription.failures = 0;
-            } catch (final Throwable failure) {
-                subscription.failures++;
-                if (subscription.failures >= MAX_CONSECUTIVE_SUBSCRIBER_FAILURES) {
-                    removeSubscriber(subscription.subscriber);
-                    reportFailure(subscription.subscriber, new RuntimeException(
-                            "Subscriber evicted after " + subscription.failures
-                                    + " consecutive failures", failure));
-                } else {
-                    reportFailure(subscription.subscriber, failure);
+        if (!batch.targetsOnly()) {
+            final Subscription[] current = subscriptions;
+            for (int i = 0; i < current.length; i++) {
+                final Subscription subscription = current[i];
+                if (terminated) {
+                    return;             // a subscriber ended the view from inside its call
                 }
+                if (!subscription.gone.get() && batch.ordinal() >= subscription.since) {
+                    call(subscription, batch);  // nothing built before its last snapshot, or its first
+                }
+            }
+        }
+        final List<Subscription> targets = batch.targets();
+        for (int i = 0; i < targets.size() && !terminated; i++) {
+            if (!targets.get(i).gone.get()) {
+                call(targets.get(i), batch);
+            }
+        }
+    }
+
+    private void call(final Subscription subscription, final StructureBatch batch) {
+        try {
+            subscription.subscriber.onBatch(batch);
+            subscription.failures = 0;
+        } catch (final Throwable failure) {
+            if (subscription.gone.get()) {
+                return;                 // it left from inside the call
+            }
+            subscription.failures++;
+            if (subscription.failures < MAX_CONSECUTIVE_SUBSCRIBER_FAILURES || !subscription.subscribed) {
+                reportFailure(subscription.subscriber, failure);
+            } else if (remove(subscription)) {          // or it has left, or been told
+                reportFailure(subscription.subscriber, new RuntimeException(
+                        "Subscriber evicted after " + subscription.failures
+                                + " consecutive failures", failure));
             }
         }
     }
@@ -674,7 +760,6 @@ public final class View extends Watcher {
         try {
             subscriber.onError(failure);
         } catch (final Throwable ignored) {
-            // Best-effort notification
         }
     }
 
@@ -709,25 +794,38 @@ public final class View extends Watcher {
 
     void clearMembership() {
         selectorMatched.clear();
-        matchedObjectIds.clear();
+        deliveredIds.clear();
     }
 
     void addMember(final long objectId) {
-        matchedObjectIds.add(objectId);
+        deliveredIds.add(objectId);
     }
 
     void removeMember(final long objectId) {
-        matchedObjectIds.remove(objectId);
+        deliveredIds.remove(objectId);
     }
 
-    private static final class Subscription {
+    static final class Subscription {
         private final BatchSubscriber subscriber;
+        /** False for one that asked for a snapshot without subscribing. */
+        private final boolean subscribed;
         private int failures;
-        /** The number of its last snapshot; until the first is on its way, past every number. */
+        /** Left, let go or told the view has: nothing more reaches it, a call under way aside. */
+        private final AtomicBoolean gone = new AtomicBoolean();
+        /** Where its last snapshot stands among the view's batches; until the first, past all. */
         private volatile long since = Long.MAX_VALUE;
 
-        Subscription(final BatchSubscriber subscriber) {
+        Subscription(final BatchSubscriber subscriber, final boolean subscribed) {
             this.subscriber = subscriber;
+            this.subscribed = subscribed;
+        }
+
+        BatchSubscriber subscriber() {
+            return subscriber;
+        }
+
+        boolean subscribed() {
+            return subscribed;
         }
     }
 }

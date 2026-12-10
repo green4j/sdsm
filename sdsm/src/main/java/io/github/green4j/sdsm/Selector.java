@@ -1029,17 +1029,13 @@ final class Selector {
         }
 
         /**
-         * Strict quoted-string reader.
-         * - Inside a string opened by `quote`, only \\ and \<quote> are valid escapes.
-         * - Any other backslash is a syntax error.
-         * - The "other" quote is a literal.
-         *
-         * @param quote opening quote character
-         * @return decoded string value
+         * @param quote the quote that opened the string; inside, only it and a backslash are
+         *              escaped, and any other backslash is an error
+         * @return the string, unescaped
          */
         private String readQuotedString(final char quote) {
             final int openingPosition = position;
-            position++; // consume opening quote
+            position++;
             final StringBuilder builder = new StringBuilder();
             while (position < source.length()) {
                 final char current = source.charAt(position);

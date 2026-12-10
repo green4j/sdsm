@@ -1,5 +1,8 @@
 package io.github.green4j.sdsm;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * One delivery to a view's subscribers: the records the view owes them, in order, over a
  * buffer the engine owns.
@@ -17,8 +20,9 @@ public final class StructureBatch {
     private long structureVersion;
     private long emittedAtNanos;
     private boolean initialSnapshot;
-    private BatchSubscriber target;
-    private boolean targetSubscribed;
+    private final List<View.Subscription> targets = new ArrayList<>(2);
+    private boolean targetsOnly;
+    private long ordinal;
 
     StructureBatch() {
     }
@@ -27,10 +31,20 @@ public final class StructureBatch {
         return buffer;
     }
 
-    void stamp(final long newBatchSequenceNumber,
+    /**
+     * @param newOrdinal             where it stands among every batch of its view, deltas and
+     *                               snapshots alike: two snapshots share a sequence number
+     * @param newBatchSequenceNumber see {@link #batchSequenceNumber()}
+     * @param newStructureVersion    see {@link #structureVersion()}
+     * @param newEmittedAtNanos      when it was built
+     * @param newInitialSnapshot     whether it is a snapshot
+     */
+    void stamp(final long newOrdinal,
+               final long newBatchSequenceNumber,
                final long newStructureVersion,
                final long newEmittedAtNanos,
                final boolean newInitialSnapshot) {
+        this.ordinal = newOrdinal;
         this.batchSequenceNumber = newBatchSequenceNumber;
         this.structureVersion = newStructureVersion;
         this.emittedAtNanos = newEmittedAtNanos;
@@ -38,20 +52,40 @@ public final class StructureBatch {
     }
 
     /**
-     * @param subscriber the only one to send it to
-     * @param subscribed whether it is a subscriber of the view, rather than someone asking once
+     * Sends it to one more, a subscription and not a subscriber, as the same subscriber may have
+     * left and come back while it is on its way; asked for twice, it goes once.
+     *
+     * @param subscription one owed it
      */
-    void targetOnly(final BatchSubscriber subscriber, final boolean subscribed) {
-        this.target = subscriber;
-        this.targetSubscribed = subscribed;
+    void target(final View.Subscription subscription) {
+        for (int i = 0; i < targets.size(); i++) {
+            if (targets.get(i).subscriber() == subscription.subscriber()) {
+                if (subscription.subscribed()) {
+                    targets.set(i, subscription);   // the one it attached by, if it has since
+                }
+                return;
+            }
+        }
+        targets.add(subscription);
     }
 
-    BatchSubscriber target() {
-        return target;
+    List<View.Subscription> targets() {
+        return targets;
     }
 
-    boolean targetSubscribed() {
-        return targetSubscribed;
+    /**
+     * @param only whether it goes to its targets alone, rather than to every subscriber as well
+     */
+    void targetsOnly(final boolean only) {
+        this.targetsOnly = only;
+    }
+
+    boolean targetsOnly() {
+        return targetsOnly;
+    }
+
+    long ordinal() {
+        return ordinal;
     }
 
     void reset() {
@@ -60,8 +94,9 @@ public final class StructureBatch {
         structureVersion = 0L;
         emittedAtNanos = 0L;
         initialSnapshot = false;
-        target = null;
-        targetSubscribed = false;
+        targets.clear();
+        targetsOnly = false;
+        ordinal = 0L;
     }
 
     /**

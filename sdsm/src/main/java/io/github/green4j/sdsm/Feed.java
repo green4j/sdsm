@@ -8,13 +8,12 @@ import java.util.function.Supplier;
  * One source pushing into one loop. A source offers what it sees from whatever thread it sees
  * it on; the loop keeps the last observation per id and hands the lot to the structure, in one
  * task with whatever else its thread has ready. While that task is in flight the loop goes on
- * coalescing,
- * so a source that talks faster than the structure writes costs batches, not queue.
+ * coalescing, so a source that talks faster than the structure writes costs batches, not queue.
  * <p>
  * What an observation says is materialized only when its version is not the one already
- * materialized for that id. What an area no longer holds is swept when the source says the
- * area is complete, and nothing is swept while the feed is stale: an unseen thing is not a
- * thing that has gone.
+ * materialized for that id, or when more is wanted of what it reached than it brought. What an
+ * area no longer holds is swept when the source says the area is complete, and nothing is swept
+ * while the feed is stale: an unseen thing is not a thing that has gone.
  *
  * @param <O> what its source observes
  */
@@ -113,6 +112,10 @@ public final class Feed<O extends Observation> {
     /**
      * Offers what the source saw. The observation belongs to the feed until
      * {@link Source#release(Observation)} hands it back.
+     * <p>
+     * What is offered of an id was fetched after whatever was offered of it before, in any
+     * area: that is how the feed knows an observation was made at the level last told. A source
+     * whose fetches of one id overlap must not fetch less at a lower level.
      *
      * @param observation what it saw
      */
@@ -191,7 +194,11 @@ public final class Feed<O extends Observation> {
                 releaseIfObservation(kind, payload);
                 return;
             }
-            filling.add(kind, payload, scope, kind == COMPLETE ? roundEnded(scope) : 0L);
+            final long[] round = roundOf(scope);
+            filling.add(kind, payload, scope, round[0], toldVersion);
+            if (kind == COMPLETE) {
+                round[0] = toldVersion;
+            }
             wake = !scheduled;
             scheduled = true;
         }
@@ -201,18 +208,20 @@ public final class Feed<O extends Observation> {
     }
 
     /**
-     * @param scope the area whose round has ended
-     * @return what the source had been told when that round began
+     * A word carries what the source had been told when the round it belongs to began, not when
+     * it is said: what it says was fetched some time before, and what it was told meanwhile
+     * may not be in it.
+     *
+     * @param scope the area
+     * @return what the source had been told when its round began, kept for the next
      */
-    private long roundEnded(final int scope) {
+    private long[] roundOf(final int scope) {
         long[] begun = roundsBegun.get(scope);
         if (begun == null) {
             begun = new long[1];
             roundsBegun.put(scope, begun);
         }
-        final long ended = begun[0];
-        begun[0] = toldVersion;
-        return ended;
+        return begun;
     }
 
     private void drainOnLoop() {
@@ -344,7 +353,7 @@ public final class Feed<O extends Observation> {
         for (int i = 0; i < batch.size; i++) {
             try {
                 batch.failures[i] = apply(batch.kinds[i], batch.payloads[i], batch.scopes[i],
-                        batch.begun[i]);
+                        batch.told[i], batch.offered[i]);
             } catch (final Throwable failure) {
                 batch.failures[i] = failure;
             }
@@ -355,24 +364,25 @@ public final class Feed<O extends Observation> {
      * @param kind    what the source said
      * @param payload what it said it of
      * @param scope   the area, for a word about one
-     * @param begun   what the source had been told when a round it completes began
+     * @param told    what the source had been told when the round the word belongs to began
+     * @param offered what it had been told when it said the word
      * @return why an observation could not be materialized, or null
      */
     private Throwable apply(final byte kind, final Object payload, final int scope,
-                            final long begun) {
+                            final long told, final long offered) {
         switch (kind) {
             case OBSERVED:
                 if (payload != null) {
                     @SuppressWarnings("unchecked")
                     final O observation = (O) payload;
-                    return materialize(observation);
+                    return materialize(observation, told, offered);
                 }
                 return null;
             case REMOVED:
                 forget((CharSequence) payload);
                 return null;
             case COMPLETE:
-                sweep(scope, begun);
+                sweep(scope, told);
                 return null;
             case UNAVAILABLE:
                 moveTo(FeedState.STALE, (Throwable) payload);
@@ -392,16 +402,24 @@ public final class Feed<O extends Observation> {
 
     /**
      * @param observation what the source saw
+     * @param told        what the source had been told when its round began
+     * @param offered     what it had been told when it offered it
      * @return why it could not be materialized, or null. What a failed one reached is claimed
      *         for it all the same - it is in the structure, and has to go with the area - and
      *         what it held before is kept, as nothing said it had gone.
      */
-    private Throwable materialize(final O observation) {
+    private Throwable materialize(final O observation, final long told, final long offered) {
         final CharSequence externalId = observation.externalId();
         final int scope = observation.scope();
         final Area area = areaOf(scope);
         Entry entry = entries.get(externalId);
-        if (entry != null && entry.scope == scope && sameVersion(entry, observation.version())) {
+        // seen knowing all it has been told: its round began after, or the one before it of the
+        // same id was offered after - a source fetches an id once at a time
+        final boolean knowing = told >= demandVersion
+                || entry != null && entry.offered >= demandVersion;
+        if (entry != null && entry.scope == scope && sameVersion(entry, observation.version())
+                && !wantedMore(entry)) {
+            entry.offered = offered;
             entry.mark = area.mark;     // unchanged, and so still here
             return null;
         }
@@ -414,6 +432,7 @@ public final class Feed<O extends Observation> {
             area.add(entry);
         }
         entry.scope = scope;
+        entry.offered = offered;
         Throwable failure = null;
         emit.beginObservation();
         try {
@@ -424,6 +443,9 @@ public final class Feed<O extends Observation> {
             emit.endObservation();
         }
         reclaim(entry, emit.touchedIds(), emit.touchedCount(), failure == null);
+        if (knowing) {
+            entry.lookedAt = structure.demandRises();
+        }
         entry.mark = area.mark;
         rememberVersion(entry, failure == null ? observation.version() : null);
         return failure;
@@ -444,10 +466,11 @@ public final class Feed<O extends Observation> {
      * @param begun what the source had been told when it began the round
      */
     private void sweep(final int scope, final long begun) {
-        if (state == FeedState.STALE) {
-            return;                     // unseen is not gone
-        }
         final Area area = areaOf(scope);
+        if (state == FeedState.STALE) {
+            area.mark++;                // unseen is not gone, and the next round begins all the same
+            return;
+        }
         for (int i = area.size - 1; i >= 0; i--) {
             final Entry entry = area.entries[i];
             if (entry.mark == area.mark || entry.level == DetailLevel.OFF.ordinal()
@@ -528,6 +551,29 @@ public final class Feed<O extends Observation> {
         return area;
     }
 
+    /**
+     * What an observation brought is fetched again, even of the same version, once more is
+     * wanted of anything it reached than was then. An entry looks once after a rise, at the
+     * objects it reached, and not at all otherwise; one seen before the source was told all
+     * there is to tell goes on looking, as what it brought may be less than is wanted now.
+     *
+     * @param entry what one observed id came to
+     * @return whether it is to be materialized again
+     */
+    private boolean wantedMore(final Entry entry) {
+        final long rises = structure.demandRises();
+        if (entry.lookedAt == rises) {
+            return false;
+        }
+        for (int i = 0; i < entry.idCount; i++) {
+            if (structure.raisedSince(entry.ids[i], entry.lookedAt)) {
+                return true;
+            }
+        }
+        entry.lookedAt = rises;
+        return false;
+    }
+
     private static boolean sameVersion(final Entry entry, final CharSequence version) {
         return entry.versioned && version != null
                 && TextObjectMap.sameText(entry.version, version);
@@ -603,23 +649,26 @@ public final class Feed<O extends Observation> {
         private byte[] kinds = new byte[32];
         private Object[] payloads = new Object[32];
         private int[] scopes = new int[32];
-        private long[] begun = new long[32];
+        private long[] told = new long[32];  // when the round of the word began
+        private long[] offered = new long[32];
         private Throwable[] failures = new Throwable[32];
         private int size;
 
         private void add(final byte kind, final Object payload, final int scope,
-                         final long roundBegun) {
+                         final long toldThen, final long toldNow) {
             if (size == kinds.length) {
                 kinds = Arrays.copyOf(kinds, size * 2);
                 payloads = Arrays.copyOf(payloads, size * 2);
                 scopes = Arrays.copyOf(scopes, size * 2);
-                begun = Arrays.copyOf(begun, size * 2);
+                told = Arrays.copyOf(told, size * 2);
+                offered = Arrays.copyOf(offered, size * 2);
                 failures = Arrays.copyOf(failures, size * 2);
             }
             kinds[size] = kind;
             payloads[size] = payload;
             scopes[size] = scope;
-            begun[size] = roundBegun;
+            told[size] = toldThen;
+            offered[size] = toldNow;
             size++;
         }
 
@@ -634,12 +683,15 @@ public final class Feed<O extends Observation> {
      * What one observed id came to: the version last materialized for it, every object that
      * materializing it reached, and how much of it anyone wants - a thing the source was told
      * to stop looking at is not swept for not having been seen, nor is one it was told to look
-     * at again after the round began.
+     * at again after the round began - and when it was last seen knowing all the source had
+     * been told, so that more wanted since is fetched again.
      */
     private static final class Entry {
         private final String externalId;
         private final StringBuilder version = new StringBuilder();
         private boolean versioned;
+        private long offered;
+        private long lookedAt;
         private int scope;
         private int indexInArea;
         private long mark;

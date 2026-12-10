@@ -34,7 +34,8 @@ public interface Source<O extends Observation> {
     /**
      * Says how much of one of the things this source speaks about is wanted now, on the loop
      * thread. This is where the fetching stops: a source paying per call stops calling for
-     * what nobody is looking at, and a source paying nothing may ignore it.
+     * what nobody is looking at, and a source paying nothing may ignore it. The level holds for
+     * every fetch begun once this has returned.
      *
      * @param externalId the id the thing carries in the world this source watches
      * @param level      what is wanted of it

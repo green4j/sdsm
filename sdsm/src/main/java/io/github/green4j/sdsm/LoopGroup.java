@@ -4,7 +4,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -12,8 +11,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  * ingest off another's thread; how many threads there are is how far that separation goes.
  */
 public final class LoopGroup implements AutoCloseable {
-
-    private static final long SHUTDOWN_TIMEOUT_SECONDS = 5;
 
     private final Structure structure;
     private final ExecutorService[] threads;
@@ -87,21 +84,7 @@ public final class LoopGroup implements AutoCloseable {
         for (int i = 0; i < snapshot.length; i++) {
             snapshot[i].close();
         }
-        for (int i = 0; i < threads.length; i++) {
-            threads[i].shutdown();
-        }
-        try {
-            for (int i = 0; i < threads.length; i++) {
-                if (!threads[i].awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                    threads[i].shutdownNow();
-                }
-            }
-        } catch (final InterruptedException interrupted) {
-            for (int i = 0; i < threads.length; i++) {
-                threads[i].shutdownNow();
-            }
-            Thread.currentThread().interrupt();
-        }
+        StructureRuntime.stop(threads);
     }
 
     boolean isClosed() {

@@ -1,17 +1,16 @@
 package io.github.green4j.sdsm.example.basic;
 
+import io.github.green4j.sdsm.BatchSubscriber;
 import io.github.green4j.sdsm.DeliveryPolicy;
 import io.github.green4j.sdsm.Input;
 import io.github.green4j.sdsm.Node;
 import io.github.green4j.sdsm.Output;
 import io.github.green4j.sdsm.Structure;
+import io.github.green4j.sdsm.StructureBatch;
 import io.github.green4j.sdsm.StructureRuntime;
 import io.github.green4j.sdsm.View;
 
-import java.util.ArrayList;
 import java.util.Collections;
-import java.util.List;
-import java.util.Map;
 import java.util.function.Consumer;
 
 /**
@@ -19,7 +18,7 @@ import java.util.function.Consumer;
  * subscriber is told first everything the view holds, then every change to it. An object
  * that stops matching leaves the view the way a removed one does.
  */
-public final class B02Views {
+public final class B11Views {
 
     public static void main(final String[] args) {
         run(System.out::println);
@@ -30,7 +29,8 @@ public final class B02Views {
             final Structure structure = runtime.newStructure();
             final int ready = structure.propertyKeys().idOf("ready");
 
-            // The services, with the links between them and the ports those links join.
+            // The services, with the links between them and the ports those links join, delivered
+            // as each task ends (B12 holds deliveries apart).
             final View services = structure.createView("services",
                     "node[$type=service], between(node[$type=service])",
                     null, DeliveryPolicy.onChange()).join();
@@ -44,14 +44,24 @@ public final class B02Views {
                     Collections.singleton("ready"), DeliveryPolicy.onChange()).join();
 
             out.accept("-- subscribed");
-            structure.subscribe(services.id(), batch -> Show.batch("services", batch, out))
-                    .join();
-            structure.subscribe(readyOnes.id(), batch -> Show.batch("ready", batch, out))
-                    .join();
+            structure.subscribe(services.id(), new BatchSubscriber() {
+                @Override
+                public void onBatch(final StructureBatch batch) {
+                    Show.batch("services", batch, out);
+                }
+
+                @Override
+                public void onError(final Throwable failure) {
+                    out.accept("services: " + failure.getMessage());
+                }
+            }).join();
+            final Runnable leaveReady = structure.subscribe(readyOnes.id(),
+                    batch -> Show.batch("ready", batch, out)).join();
             structure.subscribe(aroundIngest.id(),
                     batch -> Show.batch("around ingest", batch, out)).join();
 
             out.accept("-- two services and a link");
+            final long[] ingestId = new long[1];
             final long[] store = new long[1];
             structure.run(() -> {
                 final Node ingest = structure.createNode("ingest", "service");
@@ -61,6 +71,7 @@ public final class B02Views {
                 structure.createLink("ingest-store", "tcp", output.id(), input.id());
                 structure.setBoolean(ingest.id(), ready, true);
                 structure.setBoolean(sink.id(), ready, true);
+                ingestId[0] = ingest.id();
                 store[0] = sink.id();
             }).join();
 
@@ -71,30 +82,39 @@ public final class B02Views {
             out.accept("-- the ready view asks for what is not ready");
             structure.setViewSelector(readyOnes.id(), "node[ready=false]").join();
 
+            // So are new keys: the services view carries versions now, and nothing has one.
+            out.accept("-- the services view carries versions only");
+            structure.setViewPropertyKeys(services.id(), Collections.singleton("version")).join();
+
+            // Membership follows placement as well, and being placed is a record of its own,
+            // naming the child and the parent, so a subscriber can keep the tree.
+            out.accept("-- a view of what is under eu-de-1");
+            final View inCluster = structure.createView("under eu-de-1",
+                    "node[$name=eu-de-1], under(placement, /eu-de-1)",
+                    Collections.singleton("ready"), DeliveryPolicy.onChange()).join();
+            structure.subscribe(inCluster.id(), batch -> Show.batch("under eu-de-1", batch, out))
+                    .join();
+
+            out.accept("-- the services go into eu-de-1");
+            structure.run(() -> {
+                final Node cluster = structure.createNode("eu-de-1", "cluster");
+                structure.contain(cluster.id(), ingestId[0], "placement");
+                structure.contain(cluster.id(), store[0], "placement");
+            }).join();
+
             out.accept("-- the store is removed");
             structure.run(() -> structure.remove(store[0])).join();
 
-            // A selector answers once, without a view, too.
-            out.accept("-- a job that says nothing about being ready");
-            structure.run(() -> structure.createNode("audit", "job")).join();
-            // What has a value at all.
-            show(structure, "node[ready]", out);
-            // What is not ready - what does not say among it, which [ready!=true] would miss.
-            show(structure, "node & ![ready=true]", out);
-            // The ports of a node, linked or not.
-            show(structure, "on(node[$name=ingest])", out);
+            // Subscribing answers with the way out; a view removed tells whoever is still there.
+            out.accept("-- the ready subscriber leaves, the services view is removed");
+            leaveReady.run();
+            structure.removeView(services.id()).join();
+
+            out.accept("-- ingest is not ready");
+            structure.run(() -> structure.setBoolean(ingestId[0], ready, false)).join();
         }
     }
 
-    private static void show(final Structure structure, final String selector, final Consumer<String> out) {
-        final List<String> names = new ArrayList<>();
-        for (final Map<String, Object> object : structure.query(selector).join()) {
-            names.add(object.get("$type") + " " + object.get("$name"));
-        }
-        Collections.sort(names);
-        out.accept(selector + " " + names);
-    }
-
-    private B02Views() {
+    private B11Views() {
     }
 }

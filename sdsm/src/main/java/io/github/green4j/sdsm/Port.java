@@ -63,14 +63,6 @@ public abstract class Port extends StructureObject {
     }
 
     /**
-     * @return the copy of the world the address is declared in, {@link Domains#NO_DOMAIN}
-     *         unless the caller named one
-     */
-    public int domain() {
-        return declaration != null ? declaration.domainId : Domains.NO_DOMAIN;
-    }
-
-    /**
      * @return what it does with the address, or null if it declares none
      */
     public Role role() {
@@ -112,9 +104,6 @@ public abstract class Port extends StructureObject {
             case PropertyKeys.ADDRESS:
             case PropertyKeys.ROLE:
                 return declaration == null ? ValueType.ABSENT : ValueType.TEXT;
-            case PropertyKeys.DOMAIN:
-                return declaration == null || declaration.domainName == null
-                        ? ValueType.ABSENT : ValueType.TEXT;
             case PropertyKeys.NODE:
             case PropertyKeys.LINKS:
                 return ValueType.LONG;
@@ -142,36 +131,28 @@ public abstract class Port extends StructureObject {
                 return address();
             case PropertyKeys.ROLE:
                 return declaration != null ? declaration.role.text() : null;
-            case PropertyKeys.DOMAIN:
-                return declaration != null ? declaration.domainName : null;
             default:
                 return super.textValueOf(keyId);
         }
     }
 
     /**
-     * The addresses a port declares, what it does with them, and in which copy of the world.
+     * The addresses a port declares, and what it does with them.
      */
     static final class Declaration {
         /** Sorted, each once. */
         final String[] addresses;
         final String shown;
         final Role role;
-        final int domainId;
-        /** The domain's name, or null for {@link Domains#NO_DOMAIN}. */
-        final String domainName;
 
-        Declaration(final String[] addresses, final Role role, final int domainId, final String domainName) {
+        Declaration(final String[] addresses, final Role role) {
             this.addresses = addresses;
             this.shown = addresses.length == 1 ? addresses[0] : String.join(" ", addresses);
             this.role = role;
-            this.domainId = domainId;
-            this.domainName = domainId == Domains.NO_DOMAIN ? null : domainName;
         }
 
-        boolean sameAs(final CharSequence otherAddress, final Role otherRole, final int otherDomainId) {
-            return role == otherRole && domainId == otherDomainId
-                    && addresses.length == 1 && TextObjectMap.sameText(addresses[0], otherAddress);
+        boolean sameAs(final CharSequence otherAddress, final Role otherRole) {
+            return role == otherRole && addresses.length == 1 && TextObjectMap.sameText(addresses[0], otherAddress);
         }
 
         /**
@@ -180,13 +161,10 @@ public abstract class Port extends StructureObject {
          *
          * @param otherAddresses the addresses, in any order
          * @param otherRole      what is done with them
-         * @param otherDomainId  in which copy of the world
          * @return whether this declares them, each once, alike
          */
-        boolean sameAs(final Collection<? extends CharSequence> otherAddresses,
-                       final Role otherRole,
-                       final int otherDomainId) {
-            if (role != otherRole || domainId != otherDomainId || addresses.length != otherAddresses.size()) {
+        boolean sameAs(final Collection<? extends CharSequence> otherAddresses, final Role otherRole) {
+            if (role != otherRole || addresses.length != otherAddresses.size()) {
                 return false;
             }
             for (final CharSequence address : otherAddresses) {
