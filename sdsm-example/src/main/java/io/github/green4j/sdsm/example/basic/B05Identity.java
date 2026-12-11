@@ -11,8 +11,8 @@ import java.util.function.Consumer;
 
 /**
  * An object has two ids. The structure's is a number it hands out and never reuses; the
- * external id is what the modelled thing is called in the world that owns it - a pod's uid,
- * a deployment's name - and is how a writer finds the object again. A node is given it when it
+ * external id is what its sources call the modelled thing - a pod's uid, a deployment's
+ * name - and is how a writer finds the object again. A node is given it when it
  * is made, or never; a port of such a node is known by the node's, its side and its name -
  * {@code uid-1>out}. One external id stands for one object at a time.
  */
@@ -31,7 +31,7 @@ public final class B05Identity {
             out.accept("pod " + structure.snapshotObject(pod.id()).join());
             out.accept("port " + structure.snapshotObject(port.id()).join());
 
-            // Found by what the world calls it, on the structure's thread.
+            // Found by what its sources call it, on the structure's thread.
             out.accept("uid-1 is " + find(structure, "uid-1"));
             out.accept("uid-1>out is " + find(structure, "uid-1>out"));
             out.accept("uid-2 is " + find(structure, "uid-2"));

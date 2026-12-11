@@ -37,7 +37,7 @@ public interface Source<O extends Observation> {
      * what nobody is looking at, and a source paying nothing may ignore it. The level holds for
      * every fetch begun once this has returned.
      *
-     * @param externalId the id the thing carries in the world this source watches
+     * @param externalId the id this source names the thing by
      * @param level      what is wanted of it
      */
     default void detailLevelChanged(final CharSequence externalId, final DetailLevel level) {

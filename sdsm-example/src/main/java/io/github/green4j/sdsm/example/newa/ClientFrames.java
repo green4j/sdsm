@@ -17,7 +17,7 @@ import java.util.List;
  * Where what a client says is acted on. The frame is read on the session's own event loop,
  * because what arrives there is valid only for the length of the call; what it says then goes
  * where it belongs. Subscribing is newa's. Interest is the structure's - the client names
- * things by the id the watched world knows them by, and only the structure's thread can turn
+ * things by the id their sources know them by, and only the structure's thread can turn
  * those into objects, so the resolution and the setting are one task on it.
  */
 public final class ClientFrames implements Receiver.Text, WsApiObserverFactory {

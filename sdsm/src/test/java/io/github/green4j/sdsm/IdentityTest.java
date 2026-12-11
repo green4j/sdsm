@@ -15,9 +15,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * An object mirrors something that has its own identity elsewhere. Observing that thing again
- * has to reach the object already standing for it, or the structure grows a second copy of the
- * world every time an observation repeats.
+ * An object stands for something its sources name by an id of their own. A source naming it
+ * again has to reach the object already standing for it, or the structure grows a second copy
+ * every time an observation repeats.
  */
 class IdentityTest {
     private final StructureRuntime runtime = StructureRuntime.create(1, 1, "identity");

@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 /**
  * What a client asks for has to reach the far side of the model: a frame read on a session's
  * event loop becomes demand on an object, and demand is what a source paying per query acts
- * on. The frame names things the way the watched world does, so nothing but the structure's
+ * on. The frame names things the way their sources do, so nothing but the structure's
  * own thread can turn a name into an object.
  */
 class ClientFramesTest {

@@ -711,8 +711,8 @@ public final class Structure {
     /**
      * @param nodeName   name of the node
      * @param nodeType   type of the node
-     * @param externalId the id the thing carries in the world that owns it, unique within this
-     *                   structure and the node's for life; null if it models nothing outside
+     * @param externalId the id the sources name the thing by, unique within this structure
+     *                   and the node's for life; null if no source names it
      * @return the node
      */
     public Node createNode(final String nodeName,
@@ -1112,7 +1112,7 @@ public final class Structure {
     }
 
     /**
-     * Resolves the id a thing carries in its own world into the object modelling it; the id is
+     * Resolves the id the sources name a thing by into the object modelling it; the id is
      * read as characters, so a reused StringBuilder searches without allocating. Runs on the
      * structure's own thread.
      *
@@ -1151,7 +1151,7 @@ public final class Structure {
      * never read into, so whoever writes it decides what it is made of.
      *
      * @param portId  the input or output the thing is reachable at
-     * @param address the address, spelled as the world that owns it spells it
+     * @param address the address, spelled as the sources spell it
      */
     public void provide(final long portId, final CharSequence address) {
         declareAddress(portId, address, Role.PROVIDE);

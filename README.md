@@ -1,6 +1,21 @@
 # SDSM - Structural Data State Modelling framework
 
-A dashboard of a running system - pods, queues, the calls between them - is fed by several APIs that each see a part of it, late and out of order, and each of its screens shows a different part. SDSM is a Java library that keeps the one graph those parts add up to and tells each screen only what changed in what it shows. The graph is of named, related objects - nodes, the ports on them, the links between ports, nodes holding nodes. It is changed by tasks on a thread of its own and seen through views, each a selector with a delivery policy, which send a snapshot and then batches of changes. Change is the first-class thing, not the state.
+SDSM is a Java library that keeps a live model of what several sources say - APIs, event streams, pollers, each telling a part - and tells each of many screens only what changed in what it shows. Change is the first-class thing, not the state.
+
+SDSM is the right tool when:
+
+- **several sources each tell a part** - [assembly](#assembly) joins what they say into one [structure](#structure), so a source says what it knows now, and what it no longer says goes by itself;
+- **connections are known by their ends** - each end declares an [address](#addresses), and the link is drawn once both have, in whichever order, so neither end needs to know the other;
+- **screens show totals** - [derived properties](#derived-properties) and [groupings](#groupings) keep sums, maxima and minima up to date as the parts change, so a total is read like any other property;
+- **many screens each show a different part** - a [view](#views) per screen follows its part as the model changes, so a screen is sent just its part, along with what enters and leaves it;
+- **screens take changes, not reloads** - [delivery](#delivery) sends a snapshot, then whole consistent batches at the screen's pace, so a screen keeps up by applying them;
+- **some detail costs a fetch** - [demand](#demand) tells each source what the screens show, so detail is fetched for what is looked at.
+
+For example:
+
+- a platform - pods, queues and the calls between them, from the orchestrator, the broker and the metrics service;
+- a plant - lines, machines and the conveyors between them, from the PLC gateways, the MES and the maintenance system;
+- a trading desk - strategies, gateways, venues and the order flow between them, from the OMS, the FIX sessions and the risk system.
 
 SDSM is not the right tool when you need:
 
@@ -10,9 +25,7 @@ SDSM is not the right tool when you need:
 
 ## Modules
 
-`sdsm` is the framework, published as `io.github.green4j:sdsm`: [structure](#structure),
-[views](#views), [delivery](#delivery), [assembly](#assembly), [demand](#demand); JDK standard
-library only. `sdsm-example` holds the examples and is not published - see [Example](#example).
+`sdsm` is the framework, published as `io.github.green4j:sdsm`; JDK standard library only. `sdsm-example` holds the examples and is not published - see [Example](#example).
 Java 11 or newer; `./gradlew build` builds and tests everything.
 
 ## Getting Started
@@ -55,7 +68,7 @@ try (StructureRuntime runtime = StructureRuntime.create(2, 1, "demo")) {
 
 ## Structure
 
-Each source sees a piece of the world - the orchestrator its pods, the broker its queues, the metrics service their rates - and a client that wants the whole would have to join the pieces itself. A structure is the one graph they add up to: what each of them says, joined where it meets what the others say, and kept whole in one place. Three kinds of object and two relations:
+Each source tells a part - the orchestrator its pods, the broker its queues, the metrics service their rates - and a client that wants the whole would have to join the parts itself. A structure is the one graph they add up to: what each of them says, joined where it meets what the others say, and kept whole in one place. Three kinds of object and two relations:
 
 ```
 Object   = Node | Port | Link          each: id, type, name, typed properties; a node or port: externalId?
@@ -72,9 +85,9 @@ The laws the structure keeps by itself:
 4. **A path is a node's ancestors on an axis.** A node on an axis has one; two may share a path by names, and then a segment takes a type or an id.
 5. **A property is said or derived, never both.** The structure keeps a derived one up to date.
 
-What is left out on purpose: groups as a kind of their own (a container is a node with children, a set is a selector); relations other than containment and links (a tier, a topic, a shard is a property); copies of one world as a notion of their own (the copy is spelled into the address); and either end of a link naming the other (the address does, so sources arrive in any order).
+What is left out on purpose: groups as a kind of their own (a container is a node with children, a set is a selector); relations other than containment and links (a tier, a topic, a shard is a property); copies of one deployment as a notion of their own (the copy is spelled into the address); and either end of a link naming the other (the address does, so sources arrive in any order).
 
-Nothing is persisted. A structure is a mirror of worlds that keep their own state, so a restart asks the sources again rather than loading a copy that may have gone stale.
+Nothing is persisted. What a structure holds its sources hold too, so a restart asks them again rather than loading a copy that may have gone stale.
 
 Steps `B01Objects` and `B02Contain`.
 
@@ -119,9 +132,9 @@ The same pod seen again by the next poll has to reach the object already standin
 
 - **`$id`** - a `long` the structure assigns at creation, unique within it, stable for the life of the object and opaque: the handle every other call takes.
 
-- **`$externalId`** - the id the *modelled thing* carries in the world that owns it: a pod's UID, a queue's name. It identifies the original, not the object standing for it, so an object holds it for life and no second object may take it. It is optional: a node the structure drew for an axis of its own models nothing outside and has none. Given when a node is made (`createNode(name, type, externalId)`), resolved back through `findByExternalId(externalId)` on the structure's thread, so observing the same thing again reaches the object already standing for it instead of making a second one. It can be selected on. A port has none of its own to give: a port of a node with an external id is known by the node's, its side and its name - `pod-uid-1<in`, `pod-uid-1>orders` (`Port.appendExternalId`) - so a name is one to a side of such a node, and a source measuring the port spells the same id.
+- **`$externalId`** - the id the sources name a thing by: a pod's UID, a queue's name. It is theirs, not the structure's, so an object holds it for life and no second object may take it. It is optional: a node the structure drew for an axis of its own is named by no source and has none. Given when a node is made (`createNode(name, type, externalId)`), resolved back through `findByExternalId(externalId)` on the structure's thread, so a source naming it again reaches the object already standing for it instead of making a second one. It can be selected on. A port has none of its own to give: a port of a node with an external id is known by the node's, its side and its name - `pod-uid-1<in`, `pod-uid-1>orders` (`Port.appendExternalId`) - so a name is one to a side of such a node, and a source measuring the port spells the same id.
 
-  Uniqueness is demanded across the whole structure while an id is only unique in its own world, so a structure mirroring two worlds needs the world folded into the id (`k8s:pod:<uid>`) by whoever writes it. The structure stores and compares the id and never reads anything out of it.
+  Sources naming a thing by the same id name the same object - the orchestrator and the metrics service both name a pod by its UID. Uniqueness is demanded across the whole structure, so ids that may clash between sources - the UIDs of two clusters - need a prefix (`eu-1:pod:<uid>`) from whoever writes them. The structure stores and compares the id and never reads anything out of it.
 
 Step `B05Identity`.
 
@@ -137,7 +150,7 @@ A link runs from an output to an input, and that is the whole direction rule: a 
 
 Step `B06Addresses`.
 
-#### Copies of one world
+#### Copies of one deployment
 
 Blue and green run the same pipeline and publish under the same names, so the name alone cannot say which copy is meant. The copy is spelled into the address - `blue:orders`, `green:orders` - so each colour meets its own, and what both read, a market's `prices`, carries no colour. Green reading blue's orders during a switch is one more address it requires, `require(port, List.of("green:orders", "blue:orders"))`, and restating the set without it takes the link away. The crossing is a declaration like any other: it shows in `$address` and in the link's name, can be one address and not another, and a selector finds every port of a colour by `$address~"green:"`.
 
@@ -146,6 +159,8 @@ Step `B07Copies`.
 ### Derived properties
 
 A cluster's backlog is its streams' summed, and nobody should have to read the streams to add it up. A derived property is one fold - `derive(object, key, fold, Over)` - over the object's own properties, the children on its axis, both, or the members of a group a grouping made. A fold reads numbers, not units: a key is one quantity in one unit across the structure, and `SUM` is for what adds up - a rate, a backlog - while a lag or a share takes `MAX` or `MIN`. Two sources measuring one thing each write a key of their own, and a fold over the object's own keys makes the one a client reads. Beside a fold the structure keeps `<key>.known` and `<key>.total`, how many of its summands are known and how many there are, so a sum over half the streams is not taken for the whole.
+
+The folds are `SUM`, `MAX` and `MIN`, and what else a screen shows is made of them: a mean is the `SUM` over `.known`, how many are down the `SUM` of a 0/1 flag the materializer writes, the worst state the `MAX` of its rank, a weighted mean one `SUM` of w·x over another of w; the division is the screen's.
 
 Steps `B08Derive` and `B09OwnKeys`.
 
@@ -164,7 +179,7 @@ A client drawing the graph needs to know what each object is and what it is join
 | `$id` | every object | the structure | never | the handle every call takes, and what every change record names |
 | `$name` | every object | the caller, on creation | never | a segment of a path - `/eu-1/ingest`; a port's name on its side of its node - `ingest>orders`; a link drawn from declarations is named by its address |
 | `$type` | every object | the caller, on creation | never | a drawn link takes its provider's - `link[$type=queue]`; a path segment `type:name` tells namesakes apart; `Over.children(key, type)` folds over one type of child |
-| `$externalId` | node, port | the caller, on creation | never | the thing's own id in its world: observing it again reaches the same node, no second object takes it; a port's is its node's, its side and its name - `uid-1>orders`; a group's is `<grouping>:<key>` |
+| `$externalId` | node, port | the caller, on creation | never | the id its sources name it by: named again, it reaches the same node, no second object takes it; a port's is its node's, its side and its name - `uid-1>orders`; a group's is `<grouping>:<key>` |
 | `$axis` | a node holding others | `contain(parent, child, axis)` | fixed once it holds something | which forest it is a container in - what `under(axis, path)`, `pathOf` and `parent(axis)` walk |
 | `$node` | port | the structure | never | the node it is on; a hop - `$node.zone` |
 | `$address` | port | `provide(...)` / `require(...)` | restated whole | compared for equality: `ingest>orders` provides `queue:orders`, `billing<orders` requires it, and the link is drawn |
@@ -188,13 +203,13 @@ Step `B11Views`.
 
 ## Delivery
 
-A screen redrawn for every write would flicker through states the world was never in, and fall behind a world that changes faster than it draws.
+A screen redrawn for every write would flicker through states no source ever told, and fall behind sources that change faster than it draws.
 
 **A subscriber is told in whole batches.** A batch is internally consistent, and never a callback per change. A write that changes nothing is dropped: a source that says the whole of its scope every round writes mostly what is already there. A view owes a property, not a history of one: the value delivered is the one the structure holds when the batch is built, which is also what a snapshot of the view would say. A batch is a flat `long[]` of fixed-width records plus a `char[]` for text, read through a `ChangeCursor`, and it comes back to the engine empty to be filled again.
 
 ### Tasks
 
-A subtree seen half built is a world that never was. Everything a task changes reaches subscribers as one batch - so a whole subtree can be built, wired and populated before anyone is told about any of it. The future completes once the task has run. A task that fails is not rolled back: what it did before failing is delivered like anything else.
+A subtree seen half built is a state no source ever told. Everything a task changes reaches subscribers as one batch - so a whole subtree can be built, wired and populated before anyone is told about any of it. The future completes once the task has run. A task that fails is not rolled back: what it did before failing is delivered like anything else.
 
 ### Pace
 
@@ -218,13 +233,13 @@ A poller that lists every pod each round should not have to remember what it lis
 
 Assembly is a layer above the structure: it resolves identity, compares versions and sweeps, and its only way in is the public API a caller has. A `Source` is attached to a loop - `loop.attach(sourceId, source, materializer)` - and pushes what it sees into the `Feed` it is given; the feed keeps the last observation per id and hands what it holds when the loop wakes to the structure as one task; a round may take several. The feeds of a `LoopGroup` run on its loops, one or more to a thread. The loop writes nothing and waits for nothing, so a source that has gone quiet - or a structure that is busy - holds up no other loop. While a batch is in flight the loop goes on coalescing, so a source talking faster than the structure writes costs batches, not queue.
 
-An observation carries the id the thing has in its own world, the scope it belongs to, and whatever that world calls this state of it. The version is compared, never read into. The scope is the source's own number for a part of the world it can speak for as a whole, and a round speaks for its scope only. A source that reports its removals instead says `removed(externalId)` and is never swept.
+An observation carries the id the source names the thing by, the scope it belongs to, and the source's own version of its state. The version is compared, never read into. The scope is the source's own number for a part it can speak for as a whole, and a round speaks for its scope only. A source that reports its removals instead says `removed(externalId)` and is never swept.
 
-`Materializer` runs on the structure's thread, inside that task, and writes through `Emit` - a class, not an interface anyone can be handed: the structure is not in its reach, so it cannot start a task, wait on one, or read around what it is writing. Every object it names, it names by the id the observed world knows it by, so materializing twice reaches what the first time made: a node by its own, a port by its node's, its side and its name - so `emit.input(node, name, type)` takes a node with an external id. An observation says where its node is now, so `emit.contain` takes a node from the parent it had on that axis. What an observation reached last time and does not reach now goes with it.
+`Materializer` runs on the structure's thread, inside that task, and writes through `Emit` - a class, not an interface anyone can be handed: the structure is not in its reach, so it cannot start a task, wait on one, or read around what it is writing. Every object it names, it names by the id its source knows it by, so materializing twice reaches what the first time made: a node by its own, a port by its node's, its side and its name - so `emit.input(node, name, type)` takes a node with an external id. An observation says where its node is now, so `emit.contain` takes a node from the parent it had on that axis. What an observation reached last time and does not reach now goes with it.
 
 Two clusters putting themselves in the same region both say the region is there, and it outlives the first of them to stop - sweeping takes away what nothing claims any more, not what one thing stopped claiming.
 
-A feed is `LOADING` until its source completes a scope, then `CONVERGED`. `unavailable(reason)` makes it `STALE` and stops sweeping: a thing nobody can see is not a thing that has gone. The materializer is told, so it can put that in the graph - what staleness means for the things being modelled is its to decide, and to the structure `state` is an ordinary property.
+A feed is `LOADING` until its source completes a scope, then `CONVERGED`. `unavailable(reason)` makes it `STALE` and stops sweeping: a source that cannot see is not a source saying something has gone. The materializer is told, so it can put that in the graph - what staleness means for what the source told is its to decide, and to the structure `state` is an ordinary property.
 
 Step `B13Feed`.
 

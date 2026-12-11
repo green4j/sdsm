@@ -230,7 +230,7 @@ class DemandTest {
 
     /**
      * A value dropped when it stopped being wanted comes back when it is wanted again, though
-     * the world, and so the version, has not changed.
+     * the version has not changed.
      */
     @Test
     void shouldFetchAgainWhatIsWantedAgain() {

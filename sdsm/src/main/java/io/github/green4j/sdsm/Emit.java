@@ -3,8 +3,8 @@ package io.github.green4j.sdsm;
 import java.util.Collection;
 
 /**
- * What a materializer writes through. Every object it names is named by the id the observed
- * world knows it by, so materializing the same observation twice reaches what it made the
+ * What a materializer writes through. Every object it names is named by the id its source
+ * knows it by, so materializing the same observation twice reaches what it made the
  * first time instead of making a second one.
  * <p>
  * The structure is not in reach here: a materializer runs inside a transaction on the
@@ -57,7 +57,7 @@ public final class Emit {
     }
 
     /**
-     * @param externalId the id the node is known by in the world that owns it
+     * @param externalId the id the sources name the node by
      * @param name       name to give it if it is not there yet
      * @param type       type to give it if it is not there yet
      * @return id of the node standing for that thing

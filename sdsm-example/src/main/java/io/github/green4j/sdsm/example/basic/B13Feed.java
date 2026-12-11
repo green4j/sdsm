@@ -20,9 +20,9 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 /**
- * How the world gets into a structure: a source says what it sees, a materializer says what
+ * How what a source says gets into a structure: a source says what it sees, a materializer says what
  * that is in the graph, and the feed between them decides what is new, what is gone and what
- * the source's silence means. The world here is three pods and a watch on them.
+ * the source's silence means. The source here is a watch on three pods.
  * <p>
  * The feed runs on a loop thread of its own and writes on the structure's, so the caller
  * waits for each round to show before it looks.
@@ -34,7 +34,7 @@ public final class B13Feed {
     private static final int INFRA = 1;
 
     /**
-     * One pod as the watch saw it. Its namespace is its scope. The version is what the world
+     * One pod as the watch saw it. Its namespace is its scope. The version is what the watch
      * calls this state of it: an observation repeating a version already written is not written
      * again.
      */
@@ -201,7 +201,7 @@ public final class B13Feed {
         Show.await(() -> structure.query("node[status=Terminating]").join().size() == 1);
         print(structure, out);
 
-        // Back, it says the whole world again; what it said before is not written twice.
+        // Back, it says everything again; what it said before is not written twice.
         out.accept("-- the watch is back, and pod-d has been started meanwhile");
         watch.back();
         watch.sees(SHOP, new Pod(SHOP, "pod-a", "1", "Running"),

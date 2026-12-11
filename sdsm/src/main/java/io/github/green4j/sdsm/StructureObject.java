@@ -58,8 +58,8 @@ public abstract class StructureObject {
     public abstract ObjectKind kind();
 
     /**
-     * @return the id the thing this object models carries in the world that owns it, or null
-     *         if the object models nothing outside - a parent the structure drew itself, say
+     * @return the id the sources name the thing this object models by, or null if no source
+     *         names it - a parent the structure drew itself, say
      */
     public String externalId() {
         return externalId;
