@@ -1,15 +1,15 @@
 # SDSM - Structural Data State Modelling framework
 
-SDSM is a Java library that keeps a live model of what several sources say - APIs, event streams, pollers, each telling a part - and tells each of many screens only what changed in what it shows. Change is the first-class thing, not the state.
+SDSM is a Java library that keeps a live model of what several sources say - APIs, event streams, pollers, each telling a part - and tells each of many screens only what changed in what it shows.
 
 SDSM is the right tool when:
 
-- **several sources each tell a part** - [assembly](#assembly) joins what they say into one [structure](#structure), so a source says what it knows now, and what it no longer says goes by itself;
-- **connections are known by their ends** - each end declares an [address](#addresses), and the link is drawn once both have, in whichever order, so neither end needs to know the other;
-- **screens show totals** - [derived properties](#derived-properties) and [groupings](#groupings) keep sums, maxima and minima up to date as the parts change, so a total is read like any other property;
-- **many screens each show a different part** - a [view](#views) per screen follows its part as the model changes, so a screen is sent just its part, along with what enters and leaves it;
-- **screens take changes, not reloads** - [delivery](#delivery) sends a snapshot, then whole consistent batches at the screen's pace, so a screen keeps up by applying them;
-- **some detail costs a fetch** - [demand](#demand) tells each source what the screens show, so detail is fetched for what is looked at.
+- **several sources each tell a part** - [assembly](#assembly) joins what they say into one [structure](#structure), so a source lists what it knows now, and what it no longer lists is removed for it;
+- **connections are known by their ends** - one end says it provides an [address](#addresses) such as `queue:orders`, the other that it requires it, and the link is drawn once both have, in whichever order;
+- **screens show totals** - [derived properties](#derived-properties) and [groupings](#groupings) keep sums, maxima and minima over a node's children or a group's members up to date as they change, so a total is read like any other property;
+- **many screens each show a different part** - a [view](#views) per screen, a selector and the keys it shows, is sent only the changes in what it selects, including what comes to match it and what stops matching;
+- **screens take changes, not reloads** - [delivery](#delivery) sends a snapshot, then batches of changes - whole updates, never half of one, and no more often than the screen asks - so a screen keeps up by applying them;
+- **some data costs a call per thing** - [demand](#demand) tells each source what the screens show and in how much detail, so it calls only for what is looked at.
 
 For example:
 
